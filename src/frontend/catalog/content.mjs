@@ -25,6 +25,7 @@ export const businessProfile = {
   supportEmail: "evil1229@naver.com",
   operationHours: "09:00 ~ 18:00 시",
   returnAddress: "부천시 소사구 경인로10번길 34",
+  hostingProvider: "Vercel",
   tossEmail: "evil1229@naver.com",
   settlementBank: "국민은행",
   settlementAccount: "839201-04-201761",
