@@ -2164,7 +2164,7 @@ function renderFooter() {
           </div>
         </div>
         <div class="footer-bottom">
-          <p>대표 ${businessProfile.owner} · 사업자등록번호 ${businessProfile.businessNumber} · 이메일 ${businessProfile.supportEmail}</p>
+          <p>상호 ${businessProfile.name} · 대표 ${businessProfile.owner} · 사업자등록번호 ${businessProfile.businessNumber} · 통신판매업 신고번호 ${businessProfile.mailOrderNumber}<br />사업장 ${businessProfile.address} · 고객센터 ${businessProfile.supportPhone} · 이메일 ${businessProfile.supportEmail} · 호스팅 제공 ${businessProfile.hostingProvider}</p>
           <small>Copyright(C) 2025 REBALL LOSTBALL. All rights reserved.</small>
         </div>
       </section>
@@ -5198,6 +5198,7 @@ function renderBusinessInfo() {
     ["이메일", businessProfile.supportEmail],
     ["운영시간", `평일 ${businessProfile.operationHours}`],
     ["반품 주소", businessProfile.returnAddress],
+    ["호스팅 서비스 제공자", businessProfile.hostingProvider],
   ];
   layout(`
     <section class="page-title">
