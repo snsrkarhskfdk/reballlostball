@@ -3373,6 +3373,7 @@ function renderCheckoutSummarySection(deliveryFee, finalAmount) {
         ${icons.chevron}
       </button>
       <small class="checkout-summary-note">주문 금액은 서버에서 다시 계산되며, 주문 생성 후 토스페이먼츠 결제창으로 이동합니다.</small>
+      ${reviewNoticeHtml()}
     </aside>
   `;
 }
@@ -3532,7 +3533,9 @@ async function handlePaymentReturn() {
     state.paymentRequestState = result.paid ? "paid" : "waiting_for_deposit";
     replacePaymentReturnUrl(`/order/${encodeURIComponent(order.id)}`);
     renderRoute();
-    showToast(result.paid ? "결제가 완료되었습니다." : "가상계좌 입금 안내를 확인해 주세요.");
+    showToast(result.paid
+      ? (paymentProfile.reviewNotice ? "테스트 결제가 완료되었습니다. 실제 대금 청구와 상품 발송은 없습니다." : "결제가 완료되었습니다.")
+      : "가상계좌 입금 안내를 확인해 주세요.");
   } catch (error) {
     state.paymentRequestState = "error";
     replacePaymentReturnUrl("/payment/fail");
@@ -3543,6 +3546,12 @@ async function handlePaymentReturn() {
     });
   }
   return true;
+}
+
+function reviewNoticeHtml() {
+  return paymentProfile.reviewNotice
+    ? `<p class="order-privacy-note review-stage-note" role="note"><strong>테스트 결제 안내</strong> ${escapeHtml(paymentProfile.reviewNotice)}</p>`
+    : "";
 }
 
 function renderOrder(orderId) {
@@ -3580,6 +3589,7 @@ function renderOrder(orderId) {
         <div><dt>결제금액</dt><dd>₩${money.format(order.total)}</dd></div>
       </dl>
       ${guestLookupNotice}
+      ${reviewNoticeHtml()}
       <p class="order-privacy-note">비회원 주문조회는 주문번호와 주문 생성 시 발급된 무작위 조회 토큰으로만 확인할 수 있습니다.</p>
       <div class="action-row center">
         ${retryablePayment ? `<button class="primary-btn" type="button" data-payment-retry="${escapeHtml(order.id)}">결제 다시 시도</button>` : ""}

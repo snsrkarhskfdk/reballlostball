@@ -81,6 +81,9 @@ export const storeGalleryPhotos = [
 export const paymentProfile = {
   methods: ["카드", "계좌이체", "가상계좌", "간편결제"],
   transferLabel: "계좌이체 입금 계좌",
+  // REVIEW stage only (no LIVE key exists yet, so every payment here is TEST).
+  // Set to "" when LIVE keys are issued and real sales open.
+  reviewNotice: "현재 결제 서비스 오픈 준비 기간입니다. 결제는 토스페이먼츠 테스트 환경에서 진행되며 실제 대금이 청구되지 않고, 상품도 발송되지 않습니다.",
 };
 
 export const lostballNotice = [
