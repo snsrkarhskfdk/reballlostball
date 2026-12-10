@@ -1,0 +1,43 @@
+{
+  "receipt": "R08_20261210_review_test_window",
+  "approval": "owner chat 2026-12-10 \"둘 다 진행\" answering: b87f396 prod deploy + one prod guest TEST order, payment window only, no payment",
+  "deploy": {
+    "id": "dpl_14XKhES381Da1nxPmSVJcLjkp8nB",
+    "sha": "b87f396634f41ea052ab321c622a421fbb1982ba",
+    "ref": "fix/pg-review-footer-business-info",
+    "created_kst": "2026-12-10 13:48:38",
+    "ready_kst": "2026-12-10 13:48:46",
+    "aliases": ["reballlostball.com", "www.reballlostball.com", "reballlostball.vercel.app"],
+    "live_check": "curl https://reballlostball.com/src/frontend/catalog/content.mjs contains reviewNotice; /app.js 6 matches",
+    "rollback_candidate": "dpl_E2QbmWNpFtRkv2r7awyjEX7B2cVJ (bfefb8a)"
+  },
+  "test_order": {
+    "order_no": "RB-234424BDCAAF4B38A25A26FB",
+    "created_kst": "2026-12-10 13:54:16",
+    "item": "Bridgestone TOUR B A 10-pack, SKU RB-260820-742C70803AB138AF, qty 1",
+    "total_krw": 18500,
+    "guest": true,
+    "delivery_data": "synthetic, marked TEST: receiver 'TEST 결제창확인', phone 010-0000-0000, zip 00000, address 'TEST 주문 - 발송하지 않음 (PG 심사 결제창 확인)'",
+    "db_after": "status payment_ready, payment_status ready, provider toss_payments, payments rows 1, inventory reserved 1",
+    "reservation_expires_kst": "2026-12-10 14:34:16 (cron reball-expire-order-reservations every 5 min releases it)",
+    "handling": "not shipped, not settled, excluded from stock and sales; guest lookup token not recorded"
+  },
+  "screens_checked": {
+    "method": "ego-browser task space 1 (created for this goal, closed after), DOM + accessibility snapshot; screenshots hung (Page.captureScreenshot timeout x4, RAM 13.4%) so no PNG",
+    "home_footer": "footer shows 상호, 대표, 사업자등록번호 867-01-03727, 통신판매업 제 2025-부천소사-0655 호, 사업장 주소, 고객센터, 이메일, 호스팅 Vercel",
+    "product": "#/product/bridgestone-tour-b-lostball, ₩15,000, 재고 35세트",
+    "checkout": "#/checkout shows note '테스트 결제 안내' with reviewNotice text; total ₩18,500 (shipping 3,500)",
+    "order_page": "#/order/RB-234424BDCAAF4B38A25A26FB shows 결제 대기 and the same TEST note",
+    "toss_window": {
+      "element": "iframe#__tosspayments_payment-gateway_iframe__ 650x650 with dimmer",
+      "host": "payment-gateway-sandbox.tosspayments.com/pc",
+      "client_key_prefix": "test_ck_ (length 36, value not recorded)",
+      "payment_token_issued": true,
+      "rendered_text": ["결제 방법을 선택해주세요", "신용·체크카드 카드사 목록", "상품명 브리지스톤 로스트볼", "결제 금액 18,500원", "실제 결제가 안되는 테스트입니다"]
+    }
+  },
+  "not_done": ["no card selected, no payment approved, no refund", "tab closed with the window open; no fail callback was triggered"],
+  "verdict": "GATE A TEST payment window: PASS (opens, TEST environment, correct item and amount)",
+  "ci": "d9b0020: Data API grants success (run 48463387323), Full QA success (run 48463387256)",
+  "resources": "MemFree 14.1% before deploy, 13.4% before browser, 11.6% after closing the space; no Docker"
+}

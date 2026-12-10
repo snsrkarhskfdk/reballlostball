@@ -1,26 +1,26 @@
 # FINAL LAUNCH CONTROL — 리볼로스트볼
 
-갱신: 2026-12-10 11:50 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
+갱신: 2026-12-10 14:00 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
 
 ## 기준값
 
 | 항목 | 값 | 근거 |
 |---|---|---|
-| 운영 배포 | `dpl_E2QbmWNpFtRkv2r7awyjEX7B2cVJ` READY, SHA `bfefb8a` (= `9f26f27` + 푸터 수정), 12-09 18:21 승격 | Vercel API |
-| 롤백 후보 | 직전 운영 `dpl_6VBFnUd9GyFTCoxsGdJRCVymCXmV` (`9f26f27`), 그 이전 `dpl_91vHecHpdYyzziPZDfxAYxS1VDsv` (main `684d72c`) | Vercel API |
-| REVIEW 배포선 | `fix/pg-review-footer-business-info` `b87f396` (= `bfefb8a` + 결제 화면 TEST 안내). push 완료, **운영 미배포**. 로컬 lint·테스트 115/115·build PASS | git |
-| LIVE 후보 | PR #37 (`c3c1318` 원격 Full QA·Data API grants PASS, GPT 독립 확인) + 12-10 커밋 | GitHub CI |
+| 운영 배포 | `dpl_14XKhES381Da1nxPmSVJcLjkp8nB` READY, SHA `b87f396` (= `bfefb8a` + 결제 화면 TEST 안내), 12-10 13:48 (사용자 승인 "둘 다 진행") | Vercel API |
+| 롤백 후보 | 직전 운영 `dpl_E2QbmWNpFtRkv2r7awyjEX7B2cVJ` (`bfefb8a`), 그 이전 `dpl_6VBFnUd9GyFTCoxsGdJRCVymCXmV` (`9f26f27`), `dpl_91vHecHpdYyzziPZDfxAYxS1VDsv` (main `684d72c`) | Vercel API |
+| REVIEW 배포선 | `fix/pg-review-footer-business-info` `b87f396` = 현재 운영. 로컬 lint·테스트 115/115·build PASS | git |
+| LIVE 후보 | PR #37 `d9b0020` (12-10 커밋 포함) 원격 Full QA·Data API grants success, P0 회귀 검사 포함 | GitHub CI |
 | 운영 DB 함수 | `claim_payment_cancellation_v1` def md5 `f6cbbc98…` (P0 수정본). 12-10 재검증 `stranger=42501 guest_hash=22023 admin=22023` | `evidence/verify_cancel_authorization_probe.sql` |
 | Supabase PROD | `qbftalhhyfcndanrcwpy` ACTIVE_HEALTHY, 도쿄, PostgreSQL 17.6, DB 76 MB | SQL |
 | Supabase TEST | `aohziyemqxfhpbbqpicx` INACTIVE | MCP |
-| 운영 데이터 | 주문 7 (paid 2·canceled 1·payment_failed 4, 전부 2026-08/09 TEST), 회원 4 | 읽기 전용 SQL |
-| 자원 | RAM free 16.1% (11:50). 15% 경계라 브라우저는 승인된 작업 1개만, Docker 미기동 | /proc/meminfo |
+| 운영 데이터 | 주문 8 = 기존 7 (paid 2·canceled 1·payment_failed 4, 전부 2026-08/09 TEST) + 12-10 승인 TEST 주문 `RB-234424BDCAAF4B38A25A26FB`(payment_ready, 재고 예약 1개 14:34 만료), 회원 4 | 읽기 전용 SQL |
+| 자원 | RAM free 13.4% (13:50, 브라우저 전) → 11.6% (Space 종료 후). 기존 ego에 탭 1개만 썼고 새 고부하 작업 없음, Docker 미기동 | /proc/meminfo |
 
 ## 2단계 출시 기준
 
 | 단계 | 통과 조건 | 상태 |
 |---|---|---|
-| **REVIEW READY** (PG 심사) | 접속, 사업자정보·푸터, 상품, 배송·반품 정책, **TEST 결제창이 열림**, 고객이 TEST 결제를 실제 구매로 오인하지 않는 안내 | 결제창 증거·안내 문구 배포만 남음 |
+| **REVIEW READY** (PG 심사) | 접속, 사업자정보·푸터, 상품, 배송·반품 정책, **TEST 결제창이 열림**, 고객이 TEST 결제를 실제 구매로 오인하지 않는 안내 | **충족 12-10 13:54** (`receipts/R08_20261210_review_test_window.json`) |
 | **LIVE READY** (정식 판매) | R07 백업 + 격리 복원 PASS, 미적용 migration 8건 적용 + 권한 probe, 최종 QA, PG 승인·결제수단 확정, 사용자가 LIVE 키 입력, 실결제 1건 + 환불(별도 승인), `reviewNotice` 제거 | NOT_RUN |
 
 - 심사 단계는 REVIEW 배포선(운영 라인 + 안내 문구)으로 운영한다. LIVE 후보의 `public-config.mjs` LIVE 키 강제(`live_ck_`)는 그대로 두며, 정식 판매 단계의 fail-closed 검증을 유지한다. 그래서 D-04는 코드 변경 없이 닫는다.
@@ -30,7 +30,7 @@
 
 | GATE | 상태 | 요약 |
 |---|---|---|
-| A PG 심사 | **PARTIAL** | 접속·상품·정책·푸터 PASS(푸터는 소스 수준). TEST 결제창 미검증(D-03), TEST 안내 문구 준비·미배포(D-07) |
+| A PG 심사 | **PASS (REVIEW READY)** | 접속·상품·정책·푸터·TEST 안내·TEST 결제창 열림 확인. 증거는 DOM·접근성 텍스트(스크린샷 캡처는 응답 없음) |
 | B 기술 | BLOCKED | R07 백업·복원 도구를 Docker 없이 준비, 실행은 사용자 입력 대기. P0 수정 + 새 DB 회귀 검사 CI 추가 |
 | C 운영 | NOT_RUN | LIVE READY 조건 |
 | D 라이브 | NOT_RUN | PG 승인 대기 (12-09 17:24 심사 재개 요청, 3영업일 내 메일) |
@@ -39,10 +39,10 @@
 
 - PASS 운영 접속: `https://reballlostball.com/` 200, Vercel icn1.
 - PASS 사업자 정보 값: 코드 `businessProfile` = DB `store_profile`(`verified_from_toss_2026-08-26`) 일치. 주소는 사업자등록증과 대조 필요(과거 메모의 송내동 300-12 지번 표기와 동일 장소인지 사용자 확인).
-- PASS(소스) 푸터 표시의무: 운영 `app.js`·`/business`·`content.mjs`에서 상호·대표·사업자번호·통신판매업 신고번호·주소·고객센터·이메일·호스팅 제공자 확인. 렌더 스크린샷 미실행.
+- PASS 푸터 표시의무: 12-10 운영 렌더 DOM에서 상호·대표·사업자번호·통신판매업 신고번호·주소·고객센터·이메일·호스팅 제공자 확인. 스크린샷은 ego 캡처 응답 없음으로 미확보.
 - PASS 판매 상품: 9개 그룹, 재고 있는 옵션 6개(15,000~33,000원), 썸네일 누락 0.
 - PASS 배송·반품 값: 기본 3,500원, 50,000원 이상 무료, 도서산간 +2,000원, 단순변심 7일·왕복 7,000원, 하자 30일 판매자 부담.
-- **NOT_RUN TEST 결제창**: HTML의 client key가 빈 것은 설계상 정상이다. 결제창 키는 주문이 `payment_ready`가 된 뒤 `prepare-payment`가 운영 Edge 비밀 `TOSS_PAYMENTS_CLIENT_KEY`(형식 `test_|live_` + `ck_|gck_`)에서 내려준다. 키가 없거나 형식이 틀리면 503 `PAYMENT_CONFIG_MISSING`. 결제창이 열리는지는 client key만으로 정해지고, 11-28 R06에서 재발급·삭제된 것은 **secret key**(승인·조회·취소용)다. 따라서 심사 요건(창 열림)은 운영 주문 1건으로 직접 확인하는 것이 가장 짧은 증거다. 별도 승인 대상(아래 1번).
+- **PASS TEST 결제창 (12-10 13:54)**: 운영 비회원 주문 `RB-234424BDCAAF4B38A25A26FB`(브리지스톤 A 10구 1개 ₩15,000 + 배송 ₩3,500, 배송값은 TEST 표시 합성값). `토스 결제하기` → `payment-gateway-sandbox.tosspayments.com/pc` 결제창 iframe(650×650)이 열리고 client key 접두사 `test_ck_`, 결제 토큰 발급, 화면 문구 `상품명 브리지스톤 로스트볼`·`결제 금액 18,500원`·`실제 결제가 안되는 테스트입니다`. 카드 선택·승인·환불은 하지 않았다. 주문서·주문 화면 모두 `테스트 결제 안내` 표시. 근거 `receipts/R08_20261210_review_test_window.json`.
 - 미확인(P2) 상품 기준 충돌: 브랜드혼합·일반브랜드 100구 옵션 등급이 DB상 A/B(지시서 원칙 A/A-). 둘 다 재고 0이라 구매 불가. 변경하지 않음.
 
 ## 결함
@@ -50,12 +50,12 @@
 | ID | 등급 | 내용 | 상태 |
 |---|---|---|---|
 | D-01 | **P0** | 운영 `claim_payment_cancellation_v1` 권한식 NULL 버그 | **CLOSED 12-09 18:20**, 12-10 재검증 동일. 수정 전 본문은 `evidence/forensic_vulnerable_…_DO_NOT_APPLY.sql`(포렌식 전용, 재적용 금지). 장애 대응은 `evidence/emergency_disable_payment_cancellation.sql`(service_role EXECUTE 회수 → 사이트 취소 중지, Toss 콘솔 수동 처리). 새 DB 회귀 검사는 `scripts/test-data-api-grants.mjs`. 이력 대응은 `evidence/MIGRATION_LEDGER_PROD_20261210.md` |
-| D-02 | P1 | 푸터 표시의무 누락 | **CLOSED 12-09 18:21**. 렌더 스크린샷만 남음 |
-| D-03 | P1(의심) | 운영 TEST 결제창 미검증 | 운영 TEST 주문 1건(결제창 열림까지) 승인 대기 |
+| D-02 | P1 | 푸터 표시의무 누락 | **CLOSED 12-09 18:21**. 12-10 렌더 DOM 확인 |
+| D-03 | P1(의심) | 운영 TEST 결제창 미검증 | **CLOSED 12-10 13:54**: 결제창 열림 확인(위 GATE A) |
 | D-04 | P1 | 후보가 운영 빌드에 `live_ck_` 강제 | **CLOSED(결정) 12-10**: 심사는 REVIEW 배포선, 후보 강제 조건 유지 |
 | D-05 | P2 | 회원가입 메일 429 복구 미해결(R07 승계) | 미착수 |
 | D-06 | P2 | TEST 도쿄 리전 `API_KEY_ACCESS_DENIED`, 운영 LIVE 대사 미검증(R07 승계) | LIVE 키 후 |
-| D-07 | P1 | 운영 결제 화면에 TEST 안내가 없어 실제 구매로 오인 가능 | `b87f396` 준비, 운영 배포 승인 대기 |
+| D-07 | P1 | 운영 결제 화면에 TEST 안내가 없어 실제 구매로 오인 가능 | **CLOSED 12-10 13:48**: `b87f396` 운영 배포, 주문서·주문 화면 표시 확인 |
 
 ## R07 백업·복원 (Docker 없는 경로, 12-10 준비)
 
@@ -67,13 +67,11 @@
 
 ## 증거 승계
 
-R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계하며 재실행하지 않는다. 12-09 운영 변경은 사용자 승인("둘 다 진행") 2건뿐이다: DB 함수 1개 교체, 프런트 재배포. 12-10 운영 접근은 읽기 전용 SQL(probe는 마지막 RAISE로 중단, 쓰기 0)이며, 운영 데이터 행 변경은 0이다.
+R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계하며 재실행하지 않는다. 12-09 운영 변경은 사용자 승인("둘 다 진행") 2건뿐이다: DB 함수 1개 교체, 프런트 재배포. 12-10 운영 변경은 사용자 승인("둘 다 진행") 2건이다: `b87f396` 프런트 배포, 비회원 TEST 주문 1건(사이트 정상 경로로 생성, 결제 없음). 그 밖의 운영 접근은 읽기 전용 SQL이다.
 
 ## 사용자 개입 대기
 
-1. **승인 필요 — REVIEW 마무리**
-   - (a) `b87f396` 운영 배포. 결제 화면 TEST 안내만 바뀐다.
-   - (b) 운영 비회원 TEST 주문 1건으로 결제창이 열리는 것까지만 확인하고 결제는 하지 않는다. 주문번호는 증거에 기록한다. 예약된 재고 1개는 만료 cron이 풀고, 발송·정산 대상이 아니다.
+1. ~~승인 필요 — REVIEW 마무리~~ 12-10 완료(배포 + TEST 결제창). TEST 주문 `RB-234424BDCAAF4B38A25A26FB`는 발송·정산하지 않는다.
 2. **R07 (사용자 직접)**
    - 위 zip을 받아 `C:\Tools`에 풀어 `C:\Tools\pgsql\bin`을 만든다.
    - 본인 PowerShell에서 `tools\R07_backup_export.ps1 -PgBin C:\Tools\pgsql\bin`을 실행하고, 화면에 비밀번호를 입력한다.
@@ -83,6 +81,6 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 
 ## 다음 실행 (Claude)
 
-- 12-10 커밋의 `Data API grants` CI 결과 확인 (새 P0 회귀 검사 포함).
-- 1번 승인 시: 배포 → 기존 ego Space 재사용 → 홈·푸터·상품·주문서·TOSS 결제창 화면 증거 → GATE A 판정.
+- 14:40 KST 이후 TEST 주문의 재고 예약이 해제됐는지 읽기 전용 SQL로 확인한다.
 - 2번 영수증 수신 시: GATE B 백업·복원 판정, 이후 migration 8건 적용 계획(대응표 규칙)을 승인 요청.
+- PG 승인 메일 수신 시: LIVE READY 조건으로 넘어간다(LIVE 키는 사용자 입력, `reviewNotice` 제거).
