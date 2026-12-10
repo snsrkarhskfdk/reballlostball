@@ -1,6 +1,6 @@
 # FINAL LAUNCH CONTROL — 리볼로스트볼
 
-갱신: 2026-12-10 15:10 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
+갱신: 2026-12-10 21:55 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
 
 ## 기준값
 
@@ -31,7 +31,7 @@
 | GATE | 상태 | 요약 |
 |---|---|---|
 | A PG 심사 | **PASS (REVIEW READY)** | 접속·상품·정책·푸터·TEST 안내·TEST 결제창 열림 확인. 화면 캡처 8장 `evidence/R08_review_screens_20261210/` (내장 브라우저) |
-| B 기술 | BLOCKED | R07 백업·복원 도구를 Docker 없이 준비, 실행은 사용자 입력 대기. P0 수정 + 새 DB 회귀 검사 CI 추가 |
+| B 기술 | **백업·복원 PASS, migration 대기** | R07 실제 백업 + 격리 복원 PASS(12-10, 응용 데이터): 5개 테이블 건수·P0 함수 md5 일치. pg_cron·vault 객체는 이 복원에서 검증하지 못함(영수증에 명시). 남음: 미적용 migration 8건 적용 + 권한 probe(별도 승인) |
 | C 운영 | NOT_RUN | LIVE READY 조건 |
 | D 라이브 | NOT_RUN | PG 승인 대기 (12-09 17:24 심사 재개 요청, 3영업일 내 메일) |
 
@@ -62,8 +62,8 @@
 - 도구: PostgreSQL 17 공식 Windows 바이너리 zip(postgresql.org Windows 다운로드 페이지가 안내하는 EDB 배포). `postgresql-17.12-1-windows-x64-binaries.zip`, 386,263,884 bytes, `https://get.enterprisedb.com/postgresql/`. 서버 17.6과 같은 메이저 버전이다. 스크립트는 `pg_dump.exe`의 Authenticode 서명이 Valid인지와 17.x인지 확인한다.
 - `tools/R07_backup_export.ps1`: 사용자 본인의 PowerShell에서 실행한다. 숨김 입력으로 비밀번호를 받아 해당 프로세스 환경에만 두고, 종료 시 지운다. 세션 풀러 `aws-1-ap-northeast-1.pooler.supabase.com:5432`(12-10 비밀번호 없이 호스트만 확인) + SSL을 쓴다. pg_dump 스냅샷은 읽기 전용이다. 출력은 C: NTFS의 EFS 암호화 + 현재 사용자 전용 ACL 폴더 `%USERPROFILE%\REBALL_R07_BACKUP`(D: exFAT 불가)이며, 영수증에는 비밀이 없는 집계(행 수·sha256·크기)만 남는다.
 - `tools/R07_restore_verify.ps1`: 같은 암호화 폴더 안에 임시 클러스터(127.0.0.1:55432, 1회용 무작위 비밀번호)를 만들어 복원한다. 행 수 대조 + P0 함수 md5(`f6cbbc98…`)를 확인한 뒤 클러스터를 삭제한다. pg_cron·pg_net·vault가 없어 예약 작업·외부 호출은 실행되지 않는다. 해당 객체의 복원 오류 수는 숨기지 않고 영수증에 기록한다.
-- 이 PC에서 PowerShell 프로세스가 응답하지 않아 두 스크립트의 파서 검사는 실행하지 못했다. 첫 실행 결과로 확인한다.
-- 실제 export·복원 영수증이 나오기 전까지 GATE B 백업·복원은 PASS가 아니다.
+- **12-10 실행 결과**: 이 PC에서 PowerShell이 응답하지 않아 위 ps1 대신 같은 단계를 cmd·bash로 실행했다(pg_dump → 임시 클러스터 복원). 백업 `reball_prod_20261210T115153Z.dump` 3,182,238 bytes, sha256 `ef1e67f6…37e4e4`, 74 테이블 데이터, EFS 암호화·본인 전용 폴더. 복원 후 orders 9 / payments 9 / profiles 4 / auth.users 4 / product_variants 72가 운영과 일치하고 P0 함수 md5 `f6cbbc98…`도 일치했다. pg_restore 오류 11건은 전부 pg_cron·pg_net·supabase_vault 부재 때문이며, cron 작업 정의·vault 비밀·Storage 객체·실제 Supabase 프로젝트로의 복원은 검증하지 않았다. 영수증: `receipts/R07_20261210_backup_export.json`, `receipts/R07_20261210_restore_verify.json`.
+- 판정: GATE B 백업·복원 = **PASS(응용 데이터 범위)**, 확장 객체는 미검증으로 남긴다.
 
 ## 증거 승계
 
@@ -72,15 +72,11 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 ## 사용자 개입 대기
 
 1. ~~승인 필요 — REVIEW 마무리~~ 12-10 완료(배포 + TEST 결제창). TEST 주문 `RB-234424BDCAAF4B38A25A26FB`는 발송·정산하지 않는다.
-2. **R07 (사용자 직접)**
-   - 위 zip을 받아 `C:\Tools`에 풀어 `C:\Tools\pgsql\bin`을 만든다.
-   - 본인 PowerShell에서 `tools\R07_backup_export.ps1 -PgBin C:\Tools\pgsql\bin`을 실행하고, 화면에 비밀번호를 입력한다.
-   - 이어서 `R07_restore_verify.ps1 -PgBin C:\Tools\pgsql\bin -Dump <출력 경로>`를 실행한다.
-   - 영수증 JSON 2개의 경로를 알려 주면 판정을 기록한다.
+2. ~~R07 (사용자 직접)~~ 12-10 완료: 사용자는 DB 비밀번호 재설정·입력만 했고 백업·복원은 Claude가 실행했다. 두 영수증은 위 R07 절 참조. 이후 백업 폴더 안의 `.dump`는 사용자 본인 PC에만 둔다.
 3. (선택) TEST 결제 **승인**까지 확인하려면 Supabase 대시보드 → Reballlostball → Edge Functions → Secrets에서 `TOSS_SECRET_KEY`/`TOSS_PAYMENTS_SECRET_KEY`의 digest가 TEST 프로젝트(`aohziyem…`, 11-28 재발급 키 보관)의 같은 이름 비밀 digest와 같은지 확인한다. TEST 프로젝트가 일시중지 상태라 보이지 않으면 확인을 건너뛴다. 다르면 같은 MID `reballzgfl`의 TEST 키 세트를 사용자가 직접 입력한다. 결제창 열림에는 필요 없다.
 
 ## 다음 실행 (Claude)
 
-- 15:45 KST 이후 두 번째 TEST 주문의 예약 해제를 확인한다(첫 주문은 15:00 해제 확인).
-- 2번 영수증 수신 시: GATE B 백업·복원 판정, 이후 migration 8건 적용 계획(대응표 규칙)을 승인 요청.
+- 두 번째 TEST 주문 `RB-3D1DE3D46F34425D96E3EF05`도 예약 해제(expired:1) 확인 완료(12-10 21:4x KST).
+- **다음**: 미적용 migration 8건의 적용 계획(대응표 규칙, P0 취약 SQL 재적용 금지)을 작성해 승인 요청한다. 승인 전에는 운영 DB를 바꾸지 않는다.
 - PG 승인 메일 수신 시: LIVE READY 조건으로 넘어간다(LIVE 키는 사용자 입력, `reviewNotice` 제거).

@@ -1,0 +1,39 @@
+{
+  "step": "R07-A production backup (pg_dump, read-only)",
+  "executed_by": "Claude Code; DB password entered by the owner in a local cmd prompt (visible echo, screen cleared after Enter, variable unset after the run)",
+  "started_utc": "2026-12-10T11:51:53Z",
+  "finished_utc": "2026-12-10T11:53Z (dump file mtime 20:53 KST)",
+  "stamp": "20261210T115153Z",
+  "tooling": {
+    "pg_dump": "17.12 (EnterpriseDB official Windows binaries zip, sha256 a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c, 386263884 bytes)",
+    "path": "C:\\Tools\\pgsql\\bin"
+  },
+  "source": {
+    "project": "qbftalhhyfcndanrcwpy (Reballlostball, PRODUCTION)",
+    "server_version": "17.6",
+    "connection": "session pooler aws-1-ap-northeast-1.pooler.supabase.com:5432, sslmode=require, role postgres.<project>"
+  },
+  "dump": {
+    "file": "C:\\Users\\artis\\REBALL_R07_BACKUP\\reball_prod_20261210T115153Z.dump",
+    "format": "custom, compress=6",
+    "bytes": 3182238,
+    "sha256": "ef1e67f6391c4cc53d9363273cd5dc79044a395f18ef6ca5385c9b329137e4e4",
+    "table_data_entries": 74,
+    "pg_dump_exit_code": 0,
+    "encryption": "EFS (cipher /c shows E), decryptable only by the current Windows user; folder ACL = current user only",
+    "not_on_d_exfat": true,
+    "not_uploaded_anywhere": true
+  },
+  "exact_counts_prod": {
+    "public.orders": 9,
+    "public.payments": 9,
+    "public.profiles": 4,
+    "auth.users": 4,
+    "public.product_variants": 72,
+    "note": "counted by read-only SQL at 12:48 UTC; the last order was created at 06:02 UTC and every counted row has created_at before the dump (11:53 UTC), so these equal the dump-time counts"
+  },
+  "storage_objects": "not included (database only); Supabase Storage objects are not part of pg_dump",
+  "secrets_in_this_receipt": false,
+  "production_changed": false,
+  "attempts_note": "Earlier attempts failed on password authentication, no dump was produced, and a 0-byte file left by a launcher defect was deleted. The successful run used a visible-echo prompt because the hidden pg_dump -W prompt did not take input reliably in this terminal host. The password is not stored by this process."
+}
