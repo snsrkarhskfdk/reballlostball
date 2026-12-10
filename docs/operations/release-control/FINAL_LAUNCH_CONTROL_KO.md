@@ -79,5 +79,5 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 
 - 두 번째 TEST 주문 `RB-3D1DE3D46F34425D96E3EF05`도 예약 해제(expired:1) 확인 완료(12-10 21:4x KST).
 - migration 8건 적용 완료(12-10 승인, 오류 0). 두 번째 이후 변경은 아직 없다.
-- **다음**: ① 운영 Edge Function·프런트가 후보와 일치하는지 확인(새 관리자 함수 2개는 Edge 배포 전까지 미사용). ② 레거시 광범위 테이블 권한(anon 포함) 정리는 소비자 감사 후 별도 승인 과제. ③ LIVE READY 잔여 조건: PG 승인, LIVE 키(사용자 입력), 최종 QA, 실결제 1건 + 환불(별도 승인), `reviewNotice` 제거.
+- **다음**: ① 확인 완료(`evidence/EDGE_FRONTEND_PARITY_20261210.md`): 운영 Edge 18개는 09-08 이전 코드, 운영 프런트는 `b87f396`으로 모두 후보(PR #37)가 아니다. 후보의 Edge·프런트 수정 배포 여부와 구 Edge + 새 DB 함수 호환 시험(TEST 결제 1건)은 사용자 결정 대기. ② 레거시 광범위 테이블 권한(anon 포함) 정리는 소비자 감사 후 별도 승인 과제. ③ LIVE READY 잔여 조건: PG 승인, LIVE 키(사용자 입력), 최종 QA, 실결제 1건 + 환불(별도 승인), `reviewNotice` 제거.
 - PG 승인 메일 수신 시: LIVE READY 조건으로 넘어간다(LIVE 키는 사용자 입력, `reviewNotice` 제거).
