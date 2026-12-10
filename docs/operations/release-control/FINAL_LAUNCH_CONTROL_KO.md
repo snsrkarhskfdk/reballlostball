@@ -1,6 +1,6 @@
 # FINAL LAUNCH CONTROL — 리볼로스트볼
 
-갱신: 2026-12-10 14:00 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
+갱신: 2026-12-10 15:10 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
 
 ## 기준값
 
@@ -13,7 +13,7 @@
 | 운영 DB 함수 | `claim_payment_cancellation_v1` def md5 `f6cbbc98…` (P0 수정본). 12-10 재검증 `stranger=42501 guest_hash=22023 admin=22023` | `evidence/verify_cancel_authorization_probe.sql` |
 | Supabase PROD | `qbftalhhyfcndanrcwpy` ACTIVE_HEALTHY, 도쿄, PostgreSQL 17.6, DB 76 MB | SQL |
 | Supabase TEST | `aohziyemqxfhpbbqpicx` INACTIVE | MCP |
-| 운영 데이터 | 주문 8 = 기존 7 (paid 2·canceled 1·payment_failed 4, 전부 2026-08/09 TEST) + 12-10 승인 TEST 주문 `RB-234424BDCAAF4B38A25A26FB`(payment_ready, 재고 예약 1개 14:34 만료), 회원 4 | 읽기 전용 SQL |
+| 운영 데이터 | 주문 8 = 기존 7 (paid 2·canceled 1·payment_failed 4, 전부 2026-08/09 TEST) + 12-10 승인 TEST 주문 2건: `RB-234424BDCAAF4B38A25A26FB`(15:00 확인 payment_failed/expired, 예약 해제), `RB-3D1DE3D46F34425D96E3EF05`(캡처용, 예약 15:42 만료). 회원 4 | 읽기 전용 SQL |
 | 자원 | RAM free 13.4% (13:50, 브라우저 전) → 11.6% (Space 종료 후). 기존 ego에 탭 1개만 썼고 새 고부하 작업 없음, Docker 미기동 | /proc/meminfo |
 
 ## 2단계 출시 기준
@@ -30,7 +30,7 @@
 
 | GATE | 상태 | 요약 |
 |---|---|---|
-| A PG 심사 | **PASS (REVIEW READY)** | 접속·상품·정책·푸터·TEST 안내·TEST 결제창 열림 확인. 증거는 DOM·접근성 텍스트(스크린샷 캡처는 응답 없음) |
+| A PG 심사 | **PASS (REVIEW READY)** | 접속·상품·정책·푸터·TEST 안내·TEST 결제창 열림 확인. 화면 캡처 8장 `evidence/R08_review_screens_20261210/` (내장 브라우저) |
 | B 기술 | BLOCKED | R07 백업·복원 도구를 Docker 없이 준비, 실행은 사용자 입력 대기. P0 수정 + 새 DB 회귀 검사 CI 추가 |
 | C 운영 | NOT_RUN | LIVE READY 조건 |
 | D 라이브 | NOT_RUN | PG 승인 대기 (12-09 17:24 심사 재개 요청, 3영업일 내 메일) |
@@ -39,7 +39,7 @@
 
 - PASS 운영 접속: `https://reballlostball.com/` 200, Vercel icn1.
 - PASS 사업자 정보 값: 코드 `businessProfile` = DB `store_profile`(`verified_from_toss_2026-08-26`) 일치. 주소는 사업자등록증과 대조 필요(과거 메모의 송내동 300-12 지번 표기와 동일 장소인지 사용자 확인).
-- PASS 푸터 표시의무: 12-10 운영 렌더 DOM에서 상호·대표·사업자번호·통신판매업 신고번호·주소·고객센터·이메일·호스팅 제공자 확인. 스크린샷은 ego 캡처 응답 없음으로 미확보.
+- PASS 푸터 표시의무: 12-10 운영 렌더 DOM에서 상호·대표·사업자번호·통신판매업 신고번호·주소·고객센터·이메일·호스팅 제공자 확인. 캡처 `02_footer_business_info.jpg`.
 - PASS 판매 상품: 9개 그룹, 재고 있는 옵션 6개(15,000~33,000원), 썸네일 누락 0.
 - PASS 배송·반품 값: 기본 3,500원, 50,000원 이상 무료, 도서산간 +2,000원, 단순변심 7일·왕복 7,000원, 하자 30일 판매자 부담.
 - **PASS TEST 결제창 (12-10 13:54)**: 운영 비회원 주문 `RB-234424BDCAAF4B38A25A26FB`(브리지스톤 A 10구 1개 ₩15,000 + 배송 ₩3,500, 배송값은 TEST 표시 합성값). `토스 결제하기` → `payment-gateway-sandbox.tosspayments.com/pc` 결제창 iframe(650×650)이 열리고 client key 접두사 `test_ck_`, 결제 토큰 발급, 화면 문구 `상품명 브리지스톤 로스트볼`·`결제 금액 18,500원`·`실제 결제가 안되는 테스트입니다`. 카드 선택·승인·환불은 하지 않았다. 주문서·주문 화면 모두 `테스트 결제 안내` 표시. 근거 `receipts/R08_20261210_review_test_window.json`.
@@ -81,6 +81,6 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 
 ## 다음 실행 (Claude)
 
-- 14:40 KST 이후 TEST 주문의 재고 예약이 해제됐는지 읽기 전용 SQL로 확인한다.
+- 15:45 KST 이후 두 번째 TEST 주문의 예약 해제를 확인한다(첫 주문은 15:00 해제 확인).
 - 2번 영수증 수신 시: GATE B 백업·복원 판정, 이후 migration 8건 적용 계획(대응표 규칙)을 승인 요청.
 - PG 승인 메일 수신 시: LIVE READY 조건으로 넘어간다(LIVE 키는 사용자 입력, `reviewNotice` 제거).

@@ -7,7 +7,11 @@
     "ref": "fix/pg-review-footer-business-info",
     "created_kst": "2026-12-10 13:48:38",
     "ready_kst": "2026-12-10 13:48:46",
-    "aliases": ["reballlostball.com", "www.reballlostball.com", "reballlostball.vercel.app"],
+    "aliases": [
+      "reballlostball.com",
+      "www.reballlostball.com",
+      "reballlostball.vercel.app"
+    ],
     "live_check": "curl https://reballlostball.com/src/frontend/catalog/content.mjs contains reviewNotice; /app.js 6 matches",
     "rollback_candidate": "dpl_E2QbmWNpFtRkv2r7awyjEX7B2cVJ (bfefb8a)"
   },
@@ -33,11 +37,43 @@
       "host": "payment-gateway-sandbox.tosspayments.com/pc",
       "client_key_prefix": "test_ck_ (length 36, value not recorded)",
       "payment_token_issued": true,
-      "rendered_text": ["결제 방법을 선택해주세요", "신용·체크카드 카드사 목록", "상품명 브리지스톤 로스트볼", "결제 금액 18,500원", "실제 결제가 안되는 테스트입니다"]
+      "rendered_text": [
+        "결제 방법을 선택해주세요",
+        "신용·체크카드 카드사 목록",
+        "상품명 브리지스톤 로스트볼",
+        "결제 금액 18,500원",
+        "실제 결제가 안되는 테스트입니다"
+      ]
     }
   },
-  "not_done": ["no card selected, no payment approved, no refund", "tab closed with the window open; no fail callback was triggered"],
+  "not_done": [
+    "no card selected, no payment approved, no refund",
+    "tab closed with the window open; no fail callback was triggered"
+  ],
   "verdict": "GATE A TEST payment window: PASS (opens, TEST environment, correct item and amount)",
   "ci": "d9b0020: Data API grants success (run 48463387323), Full QA success (run 48463387256)",
-  "resources": "MemFree 14.1% before deploy, 13.4% before browser, 11.6% after closing the space; no Docker"
+  "resources": "MemFree 14.1% before deploy, 13.4% before browser, 11.6% after closing the space; no Docker",
+  "screenshots": {
+    "method": "Claude built-in browser pane (owner chose it 12-10 after ego and Chrome capture failed), pane viewport 1024x768, saved as JPEG",
+    "folder": "evidence/R08_review_screens_20261210/",
+    "files": [
+      "01_home.jpg",
+      "02_footer_business_info.jpg",
+      "03_product_bridgestone.jpg",
+      "04_checkout_form_test_data.jpg",
+      "05_checkout_summary_test_notice.jpg",
+      "06_toss_test_payment_window.jpg",
+      "07_order_page.jpg",
+      "08_order_page_test_notice.jpg"
+    ],
+    "second_test_order": {
+      "order_no": "RB-3D1DE3D46F34425D96E3EF05",
+      "created_kst": "2026-12-10 15:02",
+      "approval": "owner chat 2026-12-10 \"내장 브라우저로 진행\" answering the question to create one more TEST order for the window capture",
+      "same_synthetic_delivery_data": true,
+      "toss_window": "opened, shows 상품명 브리지스톤 로스트볼, 결제 금액 18,500원, 실제 결제가 안되는 테스트입니다; closed with X (toast 취소되었습니다), nothing paid",
+      "reservation_expires_kst": "2026-12-10 15:42:32"
+    },
+    "first_order_after": "RB-234424BDCAAF4B38A25A26FB at 15:00 KST: payment_failed / expired, reservation expired:1"
+  }
 }
