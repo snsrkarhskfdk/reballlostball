@@ -29,3 +29,7 @@
 5. 백업 파일·암호 복구 수단·담당자, 복원 검증 결과와 제한 사항을 실제 근거로 기록한다. 유료 플랜 업그레이드나 원격 프로젝트 생성은 비용과 별도 승인 없이 수행하지 않는다.
 
 위는 검토안이다. 실제 내보내기와 복원은 수행되지 않았고 백업·복원 가능성은 미확인이다.
+
+## 2026-12-10 Docker 없는 경로
+
+메모리가 부족해 Docker를 띄우지 않는 대신, PostgreSQL 17 공식 Windows 바이너리(`pg_dump`/`pg_restore`/`psql`/`initdb`/`pg_ctl`)로 진행한다. export·암호화 보관(`tools/R07_backup_export.ps1`)과 격리 복원(`tools/R07_restore_verify.ps1`)은 따로 실행해도 된다. 비밀번호는 사용자 본인의 PowerShell 숨김 입력으로만 받는다. 출력은 C: NTFS의 EFS 암호화 + 사용자 전용 ACL 폴더에 두고, 운영 DB에는 아무것도 쓰거나 복원하지 않는다. 도구 출처·크기와 실행 절차는 `FINAL_LAUNCH_CONTROL_KO.md`의 R07 절을 본다. 복원 영수증이 PASS가 될 때까지 상태는 **차단**이다.

@@ -126,6 +126,26 @@ try {
   await client.query('reset role');
   await check('three successful mutations produced audit entries', "select count(*)::int value from public.admin_audit_logs where action in ('pos_create','inquiry_reply','return_status_update')", 3);
   await client.query('rollback');
+  // P0 regression (prod incident fixed 2026-12-09): after ALL migrations, the final
+  // claim_payment_cancellation_v1 must deny an unrelated member on a guest order.
+  // profile_id is NULL there, and a NULL authorization used to fail open.
+  await client.query('begin');
+  const guestHash = 'a'.repeat(64);
+  await client.query(`insert into public.orders(id,profile_id,order_no,subtotal_krw,total_krw,payment_provider,guest_lookup_token_hash,guest_lookup_expires_at)
+    values('cccccccc-cccc-4ccc-8ccc-cccccccccccc',null,'GRANTS-GUEST',10000,10000,'toss_payments','${guestHash}',now()+interval '1 day')`);
+  await client.query("insert into public.payments(order_id,provider,requested_amount) values('cccccccc-cccc-4ccc-8ccc-cccccccccccc','toss_payments',10000)");
+  // Empty reason: an authorized caller stops at request validation (22023) before any write.
+  const cancelAs = (actorSql, hashSql) => `select public.claim_payment_cancellation_v1('GRANTS-GUEST',${actorSql},${hashSql},'p0-regression-idempotency','${'0'.repeat(64)}','',null)`;
+  await denied('unrelated member cannot cancel a guest order', cancelAs("'22222222-2222-4222-8222-222222222222'", 'null'));
+  await denied('caller with neither member nor guest token is denied', cancelAs('null', 'null'));
+  await client.query('savepoint rightful_guest');
+  let guestCode;
+  try { await client.query(cancelAs('null', `'${guestHash}'`)); } catch (error) { guestCode = error.code; }
+  await client.query('rollback to savepoint rightful_guest');
+  assert.equal(guestCode, '22023', 'rightful guest passes authorization and stops at request validation');
+  checks++;
+  console.log('PASS rightful guest passes cancellation authorization (22023 at validation)');
+  await client.query('rollback');
   // Legacy installations retain their pre-existing grants. This is deliberately
   // not a revoke/hardening migration and must not silently change that contract.
   await client.query('begin');
