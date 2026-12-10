@@ -37,17 +37,17 @@
 | 20260907050000 | admin_ops_console_v3_closure | 20260906203518 |
 | 20260907051000 | admin_ops_console_v3_policy_hardening | 20260906203528 |
 | 20260907052000 | admin_ops_console_v3_advisor_cleanup | 20260906204039 |
-| 20260909061000 | admin_order_notes_per_order | **미적용** |
-| 20260909210500 | admin_latest_payment_per_order | **미적용** |
-| 20260909211500 | orders_pagination_indexes | **미적용** |
-| 20260911000000 | edge_rate_limit_insert_race | **미적용** |
-| 20260911001000 | guest_token_rotation_settled_states | **미적용** |
+| 20260909061000 | admin_order_notes_per_order | 20261210132744 (12-10 승인 적용, 새 함수·service_role 전용 확인) |
+| 20260909210500 | admin_latest_payment_per_order | 20261210132759 (12-10 승인 적용, 새 함수·service_role 전용 확인) |
+| 20260909211500 | orders_pagination_indexes | 20261210132814 (12-10 승인 적용, 인덱스 3개 valid) |
+| 20260911000000 | edge_rate_limit_insert_race | 20261210132830 (12-10 승인 적용, prosrc md5 = repo) |
+| 20260911001000 | guest_token_rotation_settled_states | 20261210132854 (12-10 승인 적용, prosrc md5 = repo) |
 | 20260911002000 | payment_cancel_null_authorization | 20261209092020 (P0 수정, 12-09 승인 적용; 본문 prosrc md5 `70b761eb…` = repo) |
-| 20260911003000 | finalize_confirmation_after_fulfilment | **미적용** |
-| 20260914000000 | payment_cancel_refund_account_null | **미적용**. 같은 함수의 최종 본문이다. P0 가드(`coalesce(...)`, `profile_id is not null`, `if not coalesce(v_allowed, false)`)를 그대로 유지하고, 가상계좌 환불계좌 NULL 처리만 추가한다 |
-| 20261021164650 | explicit_data_api_grants | **미적용** |
+| 20260911003000 | finalize_confirmation_after_fulfilment | 20261210132925 (12-10 승인 적용, prosrc md5 = repo) |
+| 20260914000000 | payment_cancel_refund_account_null | 20261210132950 (12-10 승인 적용, prosrc md5 = repo) · P0 가드 유지, probe `42501/22023/22023` |
+| 20261021164650 | explicit_data_api_grants | 20261210133017 (12-10 승인 적용; 대상 10개 테이블 ACL 전후 동일 = 이 프로젝트에서는 no-op) |
 
-미적용 8건은 후보(PR #37)의 백엔드 수정이다. 운영 적용 시점은 LIVE READY 단계이고, R07 백업·복원 PASS 이후에 별도 승인을 받는다.
+12-10 22:27~22:31 KST(13:27~13:31 UTC)에 사용자 승인으로 8건 모두 적용했다. 근거: `receipts/MIGRATION_APPLY_20261210.json`, 계획: `MIGRATION_APPLY_PLAN_20261210_KO.md`. 이제 repo의 모든 migration이 운영에 대응된다.
 
 ## 12-09 수정의 사후 대응
 

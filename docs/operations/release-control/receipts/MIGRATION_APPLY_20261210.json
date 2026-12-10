@@ -1,0 +1,59 @@
+{
+  "step": "Production migration apply (8 pending migrations)",
+  "approval": "User approved in chat 2026-12-10: 'approve, apply' for exactly these 8 files, repo order, one at a time, stop on any error (plan: MIGRATION_APPLY_PLAN_20261210_KO.md)",
+  "executed_by": "Claude Code via Supabase MCP apply_migration",
+  "project": "qbftalhhyfcndanrcwpy (PRODUCTION, PG 17.6)",
+  "window_utc": "2026-12-10T13:27Z - 13:31Z",
+  "baseline_before": {
+    "measured_utc": "2026-12-10T13:27:03Z",
+    "orders": 9, "payments": 9, "order_events": 37,
+    "in_flight_orders": 0,
+    "cron_jobs": ["reball-expire-order-reservations", "reball-payment-reconciliation"],
+    "function_body_md5_before": {
+      "consume_edge_rate_limit_v1": "abeaf2ea87be6bdc8a83c0d13a3baca1 (pg_get_functiondef md5)",
+      "rotate_guest_lookup_token_after_payment_v2": "583bb5eaa819a905572a01b7a8fa97ea (pg_get_functiondef md5)",
+      "finalize_payment_confirmation_v1": "4539c602aaedad5d71e269036bfa1366 (pg_get_functiondef md5)",
+      "claim_payment_cancellation_v1": "f6cbbc98d7491f8000a1e80858f13617 (pg_get_functiondef md5, the 12-09 P0 fix)"
+    },
+    "rollback_source": "evidence/MIGRATION_APPLY_20261210_PRE_FUNCTIONS.sql (the 4 definitions extracted from the 12-10 backup dump sha256 ef1e67f6...37e4e4)"
+  },
+  "applied": [
+    {"repo": "20260909061000", "name": "admin_order_notes_per_order", "prod_version": "20261210132744", "result": "ok", "check": "new function, EXECUTE service_role only"},
+    {"repo": "20260909210500", "name": "admin_latest_payment_per_order", "prod_version": "20261210132759", "result": "ok", "check": "new function, EXECUTE service_role only"},
+    {"repo": "20260909211500", "name": "orders_pagination_indexes", "prod_version": "20261210132814", "result": "ok", "check": "3 indexes indisvalid and indisready"},
+    {"repo": "20260911000000", "name": "edge_rate_limit_insert_race", "prod_version": "20261210132830", "result": "ok", "check": "prosrc md5 9b5a5a3e035de42a15f06ce519283983 equals repo body; ON CONFLICT present; ACL unchanged"},
+    {"repo": "20260911001000", "name": "guest_token_rotation_settled_states", "prod_version": "20261210132854", "result": "ok", "check": "prosrc md5 29d8ad2e608634cdbcda49c239fc8ee5 equals repo body; ACL unchanged"},
+    {"repo": "20260911003000", "name": "finalize_confirmation_after_fulfilment", "prod_version": "20261210132925", "result": "ok", "check": "prosrc md5 11469c664a7147d8a6c73ca19491932d equals repo body; ACL unchanged"},
+    {"repo": "20260914000000", "name": "payment_cancel_refund_account_null", "prod_version": "20261210132950", "result": "ok", "check": "prosrc md5 871618c53b598fa495f4a6fb4c8aee9f equals repo body; refund coalesce + 3 P0 guards present; ACL unchanged"},
+    {"repo": "20261021164650", "name": "explicit_data_api_grants", "prod_version": "20261210133017", "result": "ok", "check": "applied; table ACLs of the 10 tables identical before and after (legacy wide default privileges already covered every grant), so the migration was a no-op on this project"}
+  ],
+  "authorization_probe_after_0914": {
+    "script": "evidence/verify_cancel_authorization_probe.sql",
+    "expected": "stranger=42501 guest_hash=22023 admin=22023",
+    "actual": "stranger=42501 guest_hash=22023 admin=22023",
+    "writes": 0,
+    "note": "final RAISE aborts the transaction"
+  },
+  "after_each_step": "orders 9 / payments 9 / order_events 37 / cron jobs 2 unchanged; EXECUTE for anon and authenticated false on all 6 functions",
+  "final_state": {
+    "measured_utc": "2026-12-10T13:30:28Z",
+    "orders": 9, "payments": 9, "order_events": 37,
+    "cron_runs_after_apply": "reball-payment-reconciliation and reball-expire-order-reservations succeeded at 13:30 UTC",
+    "function_body_md5_after": {
+      "admin_order_notes_page_v1": "7b9155f701271ea6f7c93812d769379c",
+      "admin_order_latest_payments_v1": "a0f6a2f35a86bd90bd05fa7a37faf328",
+      "consume_edge_rate_limit_v1": "9b5a5a3e035de42a15f06ce519283983",
+      "rotate_guest_lookup_token_after_payment_v2": "29d8ad2e608634cdbcda49c239fc8ee5",
+      "finalize_payment_confirmation_v1": "11469c664a7147d8a6c73ca19491932d",
+      "claim_payment_cancellation_v1": "871618c53b598fa495f4a6fb4c8aee9f"
+    }
+  },
+  "observations_not_changed": [
+    "10 target tables keep legacy wide table privileges for anon/authenticated (e.g. anon arwdDxtm on customer_inquiries, return_requests, pos_devices, admin_audit_logs). RLS is enabled on all 10 and no anon policy exists on those four, so access is denied by RLS, not by ACL. Tightening the ACLs is a separate hardening rollout needing a consumer audit (as the migration comment says).",
+    "consume_edge_rate_limit_v1 and the two new admin functions were not call-tested on production (would write a rate-limit row / are unused until Edge code deploys); CI covers the replay.",
+    "The deployed Edge Function source was not inspected."
+  ],
+  "not_done": ["Edge Function / frontend deploy", "supabase migration repair", "any data row change", "LIVE keys, payments, refunds"],
+  "errors": 0,
+  "secrets_in_this_receipt": false
+}

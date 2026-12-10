@@ -1,6 +1,6 @@
 # FINAL LAUNCH CONTROL — 리볼로스트볼
 
-갱신: 2026-12-10 21:55 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
+갱신: 2026-12-10 22:40 KST · 담당: Claude Code (Codex 인계) · 기존 `CONTROL_KO.md`/`TASKS.json`/receipts 체계 승계 · 목표: 12-11 내부 출시 준비 완료
 
 ## 기준값
 
@@ -31,7 +31,7 @@
 | GATE | 상태 | 요약 |
 |---|---|---|
 | A PG 심사 | **PASS (REVIEW READY)** | 접속·상품·정책·푸터·TEST 안내·TEST 결제창 열림 확인. 화면 캡처 8장 `evidence/R08_review_screens_20261210/` (내장 브라우저) |
-| B 기술 | **백업·복원 PASS, migration 대기** | R07 실제 백업 + 격리 복원 PASS(12-10, 응용 데이터): 5개 테이블 건수·P0 함수 md5 일치. pg_cron·vault 객체는 이 복원에서 검증하지 못함(영수증에 명시). 남음: 미적용 migration 8건 적용 + 권한 probe(별도 승인) |
+| B 기술 | **PASS (백업·복원 + migration 8건 적용)** | R07 백업·격리 복원 PASS(응용 데이터 범위, 확장 객체 미검증) + 12-10 승인으로 migration 8건 운영 적용·검증 완료(함수 해시 = repo, 권한 probe `42501/22023/22023`, 행 수 불변, cron 정상). 영수증 `receipts/MIGRATION_APPLY_20261210.json`. 남은 위험: 운영 Edge Function 배포본 일치 미확인 |
 | C 운영 | NOT_RUN | LIVE READY 조건 |
 | D 라이브 | NOT_RUN | PG 승인 대기 (12-09 17:24 심사 재개 요청, 3영업일 내 메일) |
 
@@ -78,5 +78,6 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 ## 다음 실행 (Claude)
 
 - 두 번째 TEST 주문 `RB-3D1DE3D46F34425D96E3EF05`도 예약 해제(expired:1) 확인 완료(12-10 21:4x KST).
-- **다음**: 미적용 migration 8건 적용 계획서 `MIGRATION_APPLY_PLAN_20261210_KO.md` 작성 완료(12-10). **사용자 승인 대기** — 승인 전에는 운영 DB를 바꾸지 않는다. 승인 시 계획대로 1개씩 적용·검증하고 영수증과 이 문서를 갱신한다.
+- migration 8건 적용 완료(12-10 승인, 오류 0). 두 번째 이후 변경은 아직 없다.
+- **다음**: ① 운영 Edge Function·프런트가 후보와 일치하는지 확인(새 관리자 함수 2개는 Edge 배포 전까지 미사용). ② 레거시 광범위 테이블 권한(anon 포함) 정리는 소비자 감사 후 별도 승인 과제. ③ LIVE READY 잔여 조건: PG 승인, LIVE 키(사용자 입력), 최종 QA, 실결제 1건 + 환불(별도 승인), `reviewNotice` 제거.
 - PG 승인 메일 수신 시: LIVE READY 조건으로 넘어간다(LIVE 키는 사용자 입력, `reviewNotice` 제거).
