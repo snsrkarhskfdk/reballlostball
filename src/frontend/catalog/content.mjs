@@ -44,9 +44,9 @@ export const shippingPolicy = {
   averageLeadTime: "1~2일",
   simpleReturnFee: 7000,
   simpleReturnWindow: "수령 후 7일 이내",
-  defectWindow: "제품 문제 발생 시 30일 이내",
+  defectWindow: "제품 이상은 수령 후 30일 이내 · 법정 청약철회 권리 별도 적용",
   simpleReturnText: "구매자 단순변심은 수령 후 7일 이내 가능하며 배송비는 구매자 부담입니다.",
-  defectReturnText: "제품에 문제가 있을 경우 30일 이내 교환/환불 가능하며 배송비는 판매자가 부담합니다.",
+  defectReturnText: "제품 이상은 수령 후 30일 이내 교환·환불을 접수할 수 있으며, 법령에 따른 소비자의 권리는 제한되지 않습니다. 표시·광고 또는 계약 내용과 다른 경우에는 상품을 공급받은 날부터 3개월 이내이면서 그 사실을 알았거나 알 수 있었던 날부터 30일 이내에 청약철회할 수 있습니다. 해당 반품 배송비는 판매자가 부담합니다.",
 };
 
 export const storeMapUrl = "https://place.map.kakao.com/450496449";
