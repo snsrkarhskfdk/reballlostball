@@ -4240,7 +4240,7 @@ function renderMypageContent() {
       <div class="page-title compact"><p>MY 쇼핑</p><h1>취소 / 반품 / 교환 / 환불</h1></div>
       <section class="mypage-card-grid three">
         <article class="mypage-info-card"><strong>단순변심</strong><p>${shippingPolicy.simpleReturnText}</p><small>반품 배송비 ${money.format(shippingPolicy.simpleReturnFee)}원</small><button class="secondary-btn compact" type="button" data-return-request="simple">접수하기</button></article>
-        <article class="mypage-info-card"><strong>상품 이상</strong><p>${shippingPolicy.defectReturnText}</p><small>수령 후 ${shippingPolicy.defectWindow}</small><button class="secondary-btn compact" type="button" data-return-request="defect">교환/환불 요청</button></article>
+        <article class="mypage-info-card"><strong>상품 이상</strong><p>${shippingPolicy.defectReturnText}</p><small>${shippingPolicy.defectWindow}</small><button class="secondary-btn compact" type="button" data-return-request="defect">교환/환불 요청</button></article>
         <article class="mypage-info-card"><strong>반품 접수</strong><p>고객센터 ${businessProfile.supportPhone}<br />${businessProfile.supportEmail}</p><small>반품 주소 ${businessProfile.returnAddress}</small><button class="secondary-btn compact" type="button" data-route="/customer-center">고객센터 보기</button></article>
       </section>
     `;
@@ -5110,7 +5110,7 @@ function renderTerms() {
       {
         heading: "제6조 (청약철회·교환·반품)",
         paragraphs: [
-          "이용자는 관련 법령에 따라 상품 수령 후 7일 이내 단순변심에 의한 청약철회를 할 수 있으며, 이 경우 왕복 배송비는 구매자가 부담합니다. 상품에 하자가 있거나 표시·광고와 다른 경우에는 수령 후 30일 이내 교환·환불이 가능하며 배송비는 회사가 부담합니다.",
+          "이용자는 관련 법령에 따라 상품 수령 후 7일 이내 단순변심에 의한 청약철회를 할 수 있으며, 이 경우 왕복 배송비는 구매자가 부담합니다. 제품 이상에 대한 수령 후 30일 이내 교환·환불 안내는 법정 권리를 제한하지 않습니다. 상품이 표시·광고 또는 계약 내용과 다르게 제공된 경우에는 상품을 공급받은 날부터 3개월 이내이면서 그 사실을 알았거나 알 수 있었던 날부터 30일 이내에 청약철회할 수 있으며, 이 경우 반품 배송비는 회사가 부담합니다.",
           "로스트볼의 등급 기준 범위 내 외관 상태(미세 스크래치·마킹·변색 등)는 하자에 해당하지 않습니다.",
         ],
       },
