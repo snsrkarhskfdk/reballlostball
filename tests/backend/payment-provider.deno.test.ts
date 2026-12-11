@@ -1473,7 +1473,7 @@ Deno.test("webhook rejects environment mismatch before provider GET or webhook m
     if (name === "assert_order_payment_environment_v1") {
       const args = await requestJson(request);
       assertEqual(args.p_key_environment, "LIVE", "assert uses server LIVE key");
-      return jsonResult({ code: "RBENV", message: "environment mismatch" }, 400);
+      return jsonResult({ status: 400, body: { code: "RBENV", message: "environment mismatch" } });
     }
     if (name) mutationCalls++;
     else providerCalls++;
