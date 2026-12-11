@@ -1262,7 +1262,7 @@ Deno.test("payment environment is derived from the server secret key prefix and 
     return Promise.resolve();
   });
   await withEnvironment({ DENO_ENV: "test" }, () => {
-    assertEqual(shippablePaymentEnvironments(), ["LIVE", "TEST"], "explicit test runtime may ship TEST orders");
+    assertEqual(shippablePaymentEnvironments(), ["TEST"], "explicit test runtime ships TEST orders only");
     return Promise.resolve();
   });
 });
@@ -1350,7 +1350,7 @@ Deno.test("reconcile-payments sends only same-environment jobs to the provider a
 
 Deno.test("admin-shipping lets only the guarded RPC decide shippable environments", async () => {
   const handler = await edgeHandler("admin-shipping");
-  for (const [runtime, allowTest] of [["production", false], ["test", true]] as const) {
+  for (const [runtime, allowTest] of [["production", false], ["test", true], ["local", true], ["development", true], ["dev", true], ["", false], ["unexpected", false]] as const) {
     const bodies: Record<string, unknown>[] = [];
     const responder = rpcOnlyResponder((name, body) => {
       if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };

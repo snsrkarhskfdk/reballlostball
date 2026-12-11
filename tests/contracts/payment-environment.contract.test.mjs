@@ -92,3 +92,14 @@ test("revenue and member totals count LIVE only; admin UI badges every order", (
   assert.equal(manager.match(/\$\{paymentEnvironmentBadge\(order\)\}/g)?.length, 3);
   assert.match(manager, /data-payment-environment=/);
 });
+
+
+test("shipping environments are exclusive and SQL denies null/mismatched classification", () => {
+  const body = migration.match(/create or replace function public\.admin_update_shipping_env_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.ok(body.includes("if p_allow_test is null or v_environment is distinct from (case when p_allow_test then 'TEST' else 'LIVE' end) then"));
+  assert.ok(body.indexOf("public.admin_update_shipping_v1(") < body.indexOf("if p_allow_test is null"), "preserve inner authorization before environment decision");
+  assert.match(body, /raise exception using errcode = 'RBENV'/);
+  assert.doesNotMatch(body, /v_environment = 'LIVE' or/);
+  const shared = read("supabase/functions/_shared/payments.ts");
+  assert.match(shared, /function shippablePaymentEnvironments\(\): PaymentEnvironment\[\] \{\s*return isExplicitNonProductionRuntime\(\) \? \["TEST"\] : \["LIVE"\];/);
+});

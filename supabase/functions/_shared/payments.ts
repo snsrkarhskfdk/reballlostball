@@ -79,9 +79,10 @@ export function paymentKeyEnvironmentOrNull(): PaymentEnvironment | null {
   try { return paymentKeyEnvironment(); } catch { return null; }
 }
 
-// LIVE only; TEST orders ship only in an explicitly non-production runtime. UNKNOWN never.
+// Exact runtime match: test runtimes see TEST only; production/default see LIVE only.
+// UNKNOWN is never eligible for shipping.
 export function shippablePaymentEnvironments(): PaymentEnvironment[] {
-  return isExplicitNonProductionRuntime() ? ["LIVE", "TEST"] : ["LIVE"];
+  return isExplicitNonProductionRuntime() ? ["TEST"] : ["LIVE"];
 }
 
 export interface PaymentProvider {

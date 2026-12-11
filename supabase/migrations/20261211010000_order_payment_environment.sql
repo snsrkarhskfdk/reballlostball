@@ -196,7 +196,8 @@ begin
 end;
 $$;
 
--- Shipping: LIVE only; TEST only when the Edge runtime is explicitly non-production.
+-- Shipping: exact runtime match only; p_allow_test=true means TEST exclusively.
+-- Preserve the existing RPC signature and delegate authorization/locking to the inner RPC.
 create or replace function public.admin_update_shipping_env_v1(
   p_actor_user_id uuid,
   p_order_id uuid,
@@ -217,7 +218,7 @@ begin
   v_result := public.admin_update_shipping_v1(p_actor_user_id, p_order_id, p_target_status,
     p_shipping_carrier, p_tracking_number);
   select payment_environment into v_environment from public.orders where id = p_order_id;
-  if not (v_environment = 'LIVE' or (coalesce(p_allow_test, false) and v_environment = 'TEST')) then
+  if p_allow_test is null or v_environment is distinct from (case when p_allow_test then 'TEST' else 'LIVE' end) then
     raise exception using errcode = 'RBENV', message = 'order payment environment is not shippable';
   end if;
   return v_result || jsonb_build_object('paymentEnvironment', v_environment);
