@@ -2,7 +2,8 @@
 R07 step A: read-only export of the production DB into an encrypted private folder. No Docker.
 
 Run this yourself in your own PowerShell window (not through an agent):
-  powershell -NoProfile -File .\R07_backup_export.ps1 -PgBin "C:\Tools\pgsql\bin"
+  powershell -NoProfile -File .\R07_backup_export.ps1 -PgBin "C:\Tools\pgsql\bin" -SslRootCert "C:\Private\supabase-ca.crt"
+  Use the CA downloaded from the authenticated Supabase database settings. No TLS fallback.
 
 - The only prompt is the production DB password. Input is hidden, and the value goes
   to psql and pg_dump via a temporary process environment variable and is cleared at the end. It is never
@@ -14,6 +15,7 @@ Run this yourself in your own PowerShell window (not through an agent):
 #>
 param(
   [Parameter(Mandatory = $true)][string]$PgBin,
+  [Parameter(Mandatory = $true)][string]$SslRootCert,
   [string]$OutDir = (Join-Path $env:USERPROFILE 'REBALL_R07_BACKUP')
 )
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,7 @@ $pgDump = Join-Path $PgBin 'pg_dump.exe'
 $psql = Join-Path $PgBin 'psql.exe'
 
 # Run in a fresh, dedicated console. Do not accept libpq target overrides or inherited credentials.
-foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE') {
+foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE','PGSSLROOTCERT') {
   if (Test-Path "Env:$name") { throw "Open a fresh PowerShell without $name" }
 }
 function Assert-PrivateEfs([string]$Path) {
@@ -77,10 +79,17 @@ $receipt = Join-Path $OutDir "reball_prod_$stamp.receipt.json"
 
 if ((Test-Path -LiteralPath $dump) -or (Test-Path -LiteralPath $receipt)) { throw 'Backup name collision' }
 # Never fall back to visible input or an inherited password file.
+if ($SslRootCert -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local CA certificate path' }
+$SslRootCert = [IO.Path]::GetFullPath($SslRootCert)
+$caDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($SslRootCert))
+if ($caDrive.DriveType -ne 'Fixed') { throw 'Local fixed disk CA certificate required' }
+$ca = Get-Item -LiteralPath $SslRootCert -Force
+if ($ca.PSIsContainer -or ($ca.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ca.Length -eq 0) { throw 'Valid local CA certificate file required' }
 $secure = Read-Host -AsSecureString '운영 DB 비밀번호 (입력 내용은 화면에 표시되지 않습니다)'
 try {
   if (-not $secure -or $secure.Length -eq 0) { throw 'Password required' }
-  $env:PGSSLMODE = 'require'
+  $env:PGSSLMODE = 'verify-full'
+  $env:PGSSLROOTCERT = $SslRootCert
   $env:PGGSSENCMODE = 'disable'
   $env:PGOPTIONS = '-c default_transaction_read_only=on'
   $env:PGPASSWORD = [Net.NetworkCredential]::new('', $secure).Password
@@ -98,7 +107,7 @@ try {
   $finished = (Get-Date).ToUniversalTime().ToString('o')
 } finally {
   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-  Remove-Item Env:PGSSLMODE, Env:PGGSSENCMODE, Env:PGOPTIONS -ErrorAction SilentlyContinue
+  Remove-Item Env:PGSSLMODE, Env:PGGSSENCMODE, Env:PGOPTIONS, Env:PGSSLROOTCERT -ErrorAction SilentlyContinue
   if ($secure) { $secure.Dispose() }
 }
 
@@ -116,6 +125,7 @@ if ($LASTEXITCODE -ne 0 -or $entries -lt 5) { throw 'Archive TOC verification fa
   count_scope = 'Before dump, separate snapshot. Investigate concurrent changes on mismatch.'
   efs_recovery = 'NOT_VERIFIED: same-user access only. Verify independent key recovery separately.'
   storage = 'Local NTFS, EFS-encrypted folder, current-user-only ACL'
+  tls_client_mode = 'verify-full'
   production_changed = $false
 } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $receipt
 Assert-PrivateEfs $receipt
