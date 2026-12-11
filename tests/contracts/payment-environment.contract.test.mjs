@@ -8,6 +8,7 @@ const preflight = read("docs/operations/release-control/evidence/REBALL_LIVE_PRE
 const edge = (name) => read(`supabase/functions/${name}/index.ts`);
 const NEW_FUNCTIONS = [
   "stamp_order_payment_environment_v1(text, text)",
+  "create_order_env_v1(uuid, text, text, jsonb, jsonb, public.payment_method, public.payment_provider, text, text)",
   "assert_order_payment_environment_v1(text, text)",
   "admin_classify_order_payment_environment_v1(uuid, text, text, text, boolean)",
   "claim_payment_cancellation_env_v1(text, uuid, text, text, text, text, text, text)",
@@ -57,13 +58,26 @@ test("preflight-pinned RPC bodies are untouched; wrappers call them and then che
   assert.match(migration, /'PAYMENT_ENVIRONMENT_UNKNOWN' else 'PAYMENT_ENVIRONMENT_MISMATCH'/);
   assert.match(migration, /p_allow_reclassify boolean default false/);
   assert.match(migration, /already classified; explicit reclassification required/);
-  assert.match(migration, /created_at < now\(\) - interval '15 minutes'/, "legacy UNKNOWN orders cannot be stamped");
+  const stamp = migration.match(/function public\.stamp_order_payment_environment_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.match(stamp, /raise exception using errcode = 'RBENV'/);
+  assert.doesNotMatch(stamp, /created_at|write_order_payment_environment/);
+  const atomic = migration.match(/function public\.create_order_env_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.match(atomic, /v_result := public\.create_order_v1\(/);
+  assert.match(atomic, /where idempotency_key = p_idempotency_key and order_no = v_result ->> 'orderNo' for update/);
+  assert.match(atomic, /if v_result -> 'duplicate' = 'false'::jsonb then/);
+  assert.match(atomic, /v_order\.payment_environment is distinct from 'UNKNOWN'/);
+  assert.match(atomic, /elsif v_result -> 'duplicate' is distinct from 'true'::jsonb\s+or v_order\.payment_environment is distinct from p_key_environment/);
+  assert.ok(atomic.indexOf("public.create_order_v1(") < atomic.indexOf("private.write_order_payment_environment("));
+  assert.doesNotMatch(atomic, /exception\s+when|created_at|commit;/i);
 });
 
 test("Edge functions take the environment from the server key and use only guarded RPCs", () => {
   const createOrder = edge("create-order");
-  assert.match(createOrder, /stamp_order_payment_environment_v1/);
-  assert.match(createOrder, /p_key_environment: paymentKeyEnvironment\(\)/);
+  assert.match(createOrder, /"create_order_env_v1"/);
+  assert.match(createOrder, /"assert_order_payment_environment_v1"/);
+  assert.doesNotMatch(createOrder, /"create_order_v1"|"stamp_order_payment_environment_v1"/);
+  assert.match(createOrder, /p_key_environment: keyEnvironment/);
+  assert.equal(createOrder.match(/paymentKeyEnvironment\(\)/g)?.length, 1);
   for (const name of ["create-order", "payment-cancel", "reconcile-payments", "prepare-payment", "payment-confirm", "admin-shipping"]) {
     assert.doesNotMatch(edge(name), /body\.(paymentEnvironment|payment_environment|keyEnvironment)/, name);
   }

@@ -6,7 +6,7 @@
 --
 -- payment_environment: TEST | LIVE | UNKNOWN. Every existing row becomes UNKNOWN (fail closed:
 -- not revenue, not shippable, never sent to a payment provider). New orders are stamped by the
--- create-order Edge function from the configured Toss SECRET key prefix, never from a request.
+-- atomic create-order RPC from the validated server payment environment, never from a request.
 -- Legacy rows change only through admin_classify_order_payment_environment_v1 (audited).
 
 alter table public.orders
@@ -62,8 +62,8 @@ end;
 $$;
 revoke all on function private.write_order_payment_environment(uuid, text, text, uuid, jsonb) from public;
 
--- create-order stamps a fresh UNKNOWN order. Legacy (older) UNKNOWN orders are refused here,
--- so an idempotent retry of an old order can never classify it.
+-- Compatibility entry point is assertion-only. No age-based classification, even for a
+-- legacy writer that created an UNKNOWN row moments ago.
 create or replace function public.stamp_order_payment_environment_v1(
   p_order_no text,
   p_key_environment text
@@ -83,14 +83,59 @@ begin
   if v_order.payment_environment = p_key_environment then
     return v_order.payment_environment;
   end if;
-  if v_order.payment_environment <> 'UNKNOWN' or v_order.created_at < now() - interval '15 minutes' then
-    raise exception using errcode = 'RBENV', message = 'order payment environment mismatch';
-  end if;
-  perform private.write_order_payment_environment(v_order.id, v_order.payment_environment,
-    p_key_environment, null, jsonb_build_object('source', 'server_key_prefix'));
-  return p_key_environment;
+  raise exception using errcode = 'RBENV', message = 'order payment environment mismatch';
 end;
 $$;
+
+-- Atomic provenance: the inner RPC takes the idempotency advisory lock and row lock.
+-- Its exact boolean duplicate=false is evidence of insertion in THIS transaction,
+-- not age or an Edge pre-read. Any mismatch or audit failure rolls back reservations too.
+create or replace function public.create_order_env_v1(
+  p_profile_id uuid,
+  p_idempotency_key text,
+  p_request_fingerprint text,
+  p_items jsonb,
+  p_address jsonb,
+  p_payment_method public.payment_method,
+  p_payment_provider public.payment_provider,
+  p_guest_token_hash text,
+  p_key_environment text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $
+declare
+  v_result jsonb;
+  v_order public.orders%rowtype;
+begin
+  if p_key_environment is null or p_key_environment not in ('TEST', 'LIVE')
+     or (p_payment_provider = 'mock' and p_key_environment <> 'TEST') then
+    raise exception using errcode = '22023', message = 'invalid payment environment';
+  end if;
+  v_result := public.create_order_v1(p_profile_id, p_idempotency_key, p_request_fingerprint,
+    p_items, p_address, p_payment_method, p_payment_provider, p_guest_token_hash);
+  select * into strict v_order from public.orders
+    where idempotency_key = p_idempotency_key and order_no = v_result ->> 'orderNo' for update;
+  if v_result -> 'duplicate' = 'false'::jsonb then
+    if v_order.payment_environment is distinct from 'UNKNOWN' then
+      raise exception using errcode = 'RBENV', message = 'unexpected new order environment';
+    end if;
+    perform private.write_order_payment_environment(v_order.id, 'UNKNOWN', p_key_environment,
+      p_profile_id, jsonb_build_object('source', 'atomic_server_create'));
+  elsif v_result -> 'duplicate' is distinct from 'true'::jsonb
+     or v_order.payment_environment is distinct from p_key_environment then
+    raise exception using errcode = 'RBENV', message = 'order payment environment mismatch';
+  end if;
+  return v_result || jsonb_build_object('paymentEnvironment', p_key_environment);
+end;
+$;
+
+-- The legacy service_role create RPC remains callable for existing REVIEW compatibility.
+-- Freeze old writers and prove effective RPC ACLs before LIVE; never use it in the new Edge.
+revoke all on function public.create_order_env_v1(uuid, text, text, jsonb, jsonb, public.payment_method, public.payment_provider, text, text) from public, anon, authenticated;
+grant execute on function public.create_order_env_v1(uuid, text, text, jsonb, jsonb, public.payment_method, public.payment_provider, text, text) to service_role;
 
 -- Read-side guard for prepare-payment and payment-confirm: UNKNOWN or another environment fails.
 create or replace function public.assert_order_payment_environment_v1(
