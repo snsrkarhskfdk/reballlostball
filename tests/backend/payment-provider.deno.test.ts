@@ -10,7 +10,10 @@ import {
   normalizedProviderResult,
   normalizeRefundReceiveAccount,
   paymentConfirmationDisposition,
+  paymentKeyEnvironment,
+  paymentKeyEnvironmentOrNull,
   paymentProvider,
+  shippablePaymentEnvironments,
   tossClientKey,
   providerFailureIsDefinitive,
 } from "../../supabase/functions/_shared/payments.ts";
@@ -33,6 +36,11 @@ import { handler as loginHandler } from "./edge-handlers/login-with-identifier.t
 import { handler as paymentConfirmHandler } from "./edge-handlers/payment-confirm.ts";
 import { handler as paymentWebhookHandler } from "./edge-handlers/payment-webhook.ts";
 import { handler as signupHandler } from "./edge-handlers/signup-with-login-id.ts";
+import { handler as paymentCancelHandler } from "./edge-handlers/payment-cancel.ts";
+import { handler as reconcileHandler } from "./edge-handlers/reconcile-payments.ts";
+import { handler as adminShippingHandler } from "./edge-handlers/admin-shipping.ts";
+import { handler as adminOrdersPageHandler } from "./edge-handlers/admin-orders-page.ts";
+import { handler as adminConsoleHandler } from "./edge-handlers/admin-console.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -72,6 +80,11 @@ const edgeHandlers = new Map<string, EdgeHandler>([
   ["payment-confirm", paymentConfirmHandler],
   ["payment-webhook", paymentWebhookHandler],
   ["signup-with-login-id", signupHandler],
+  ["payment-cancel", paymentCancelHandler],
+  ["reconcile-payments", reconcileHandler],
+  ["admin-shipping", adminShippingHandler],
+  ["admin-orders-page", adminOrdersPageHandler],
+  ["admin-console", adminConsoleHandler],
 ]);
 
 Deno.test("Supabase secret API keys stay in apikey while legacy service JWTs retain Bearer auth", async () => {
@@ -364,6 +377,9 @@ Deno.test("payment-confirm HTTP flow handles mock success once and returns the i
   let finalized = false;
   let finalizeCount = 0;
   const responder = rpcOnlyResponder(async (name, body) => {
+    if (name === "assert_order_payment_environment_v1") {
+      return "TEST"; // mock provider = TEST server key; the SQL guard compares the order
+    }
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
@@ -446,6 +462,9 @@ Deno.test("payment-confirm HTTP flow rejects a tampered amount before provider f
   const handler = await edgeHandler("payment-confirm");
   const mutationRpcs: string[] = [];
   const responder = rpcOnlyResponder(async (name) => {
+    if (name === "assert_order_payment_environment_v1") {
+      return "TEST"; // mock provider = TEST server key; the SQL guard compares the order
+    }
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
@@ -489,6 +508,9 @@ Deno.test("payment-confirm HTTP flow records a definitive mock card failure with
   let failureBody: Record<string, unknown> | null = null;
   let finalized = false;
   const responder = rpcOnlyResponder(async (name, body) => {
+    if (name === "assert_order_payment_environment_v1") {
+      return "TEST"; // mock provider = TEST server key; the SQL guard compares the order
+    }
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
@@ -1180,4 +1202,212 @@ Deno.test("Edge-returned Toss client key enforces production LIVE boundary", asy
     assertEqual(tossClientKey(), "test_ck_fixture", "isolated sandbox key remains accepted");
     return Promise.resolve();
   });
+});
+
+
+// ---------------------------------------------------------------------------
+// STEP 1 TEST/LIVE order isolation (synthetic fixtures only; no network, no DB)
+// ---------------------------------------------------------------------------
+
+const LIVE_RUNTIME = {
+  DENO_ENV: "production",
+  PAYMENT_PROVIDER: "toss_payments",
+  TOSS_SECRET_KEY: "live_sk_fixture",
+  TOSS_PAYMENTS_SECRET_KEY: null,
+} as const;
+const RBENV_ERROR = { status: 400, body: { code: "RBENV", message: "order payment environment mismatch" } };
+const OWNER_ID = "10000000-0000-4000-8000-000000000005";
+
+function adminOther(extra: (url: URL) => unknown = () => undefined) {
+  return (request: Request) => {
+    const url = new URL(request.url);
+    if (url.hostname !== "supabase.test") {
+      throw new Error(`Provider or external request must not happen: ${request.url}`);
+    }
+    if (url.pathname === "/auth/v1/user") return jsonResult({ id: OWNER_ID });
+    if (url.pathname === "/rest/v1/user_roles") return jsonResult([{ role: "owner_admin" }]);
+    const body = extra(url);
+    if (body !== undefined) return jsonResult(body);
+    throw new Error(`Unexpected HTTP request: ${request.method} ${request.url}`);
+  };
+}
+
+Deno.test("payment environment is derived from the server secret key prefix and fails closed", async () => {
+  const cases: Array<[Record<string, string | null>, string]> = [
+    [{ DENO_ENV: "production", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "live_sk_fixture" }, "LIVE"],
+    [{ DENO_ENV: "production", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "live_gsk_fixture" }, "LIVE"],
+    [{ DENO_ENV: "test", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "test_sk_fixture" }, "TEST"],
+    [{ DENO_ENV: "test", PAYMENT_PROVIDER: "mock", TOSS_SECRET_KEY: null }, "TEST"],
+    [{ DENO_ENV: "production", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "test_sk_fixture" }, "PAYMENT_CONFIG_MISSING"],
+    [{ DENO_ENV: "production", PAYMENT_PROVIDER: "mock", TOSS_SECRET_KEY: null }, "MOCK_PROVIDER_DISABLED"],
+    [{ DENO_ENV: "test", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "" }, "PAYMENT_CONFIG_MISSING"],
+    [{ DENO_ENV: "test", PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "sk_live_lookalike" }, "PAYMENT_CONFIG_MISSING"],
+  ];
+  for (const [env, expected] of cases) {
+    await withEnvironment({ TOSS_PAYMENTS_SECRET_KEY: null, ...env }, () => {
+      let actual = "";
+      try { actual = paymentKeyEnvironment(); } catch (error) { actual = (error as { code?: string }).code || "THREW"; }
+      assertEqual(actual, expected, `key environment for ${JSON.stringify(env)}`);
+      if (expected.length > 4) assertEqual(paymentKeyEnvironmentOrNull(), null, "read views see no environment");
+      return Promise.resolve();
+    });
+  }
+  await withEnvironment({ DENO_ENV: "production" }, () => {
+    assertEqual(shippablePaymentEnvironments(), ["LIVE"], "production ships LIVE orders only");
+    return Promise.resolve();
+  });
+  await withEnvironment({ DENO_ENV: "test" }, () => {
+    assertEqual(shippablePaymentEnvironments(), ["LIVE", "TEST"], "explicit test runtime may ship TEST orders");
+    return Promise.resolve();
+  });
+});
+
+Deno.test("payment-cancel refuses TEST/UNKNOWN orders under a LIVE key before any provider call", async () => {
+  const handler = await edgeHandler("payment-cancel");
+  const input = { orderNo: "RB-ENV-0001", reason: "고객 요청 취소", guestLookupToken: "guest-lookup-token-for-cancel" };
+  const headers = { "idempotency-key": "cancel-env-key-000001" };
+  for (const scenario of ["db-wrapper-refuses", "claim-reports-test"]) {
+    const rpcs: string[] = [];
+    const claims: Record<string, unknown>[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      rpcs.push(name);
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+      if (name === "claim_payment_cancellation_env_v1") {
+        claims.push(body);
+        if (scenario === "db-wrapper-refuses") return RBENV_ERROR;
+        return { status: "cancel_requested", paymentKey: "pk_test_fixture_0001", cancelAmount: 18_000,
+          canceledAmountBefore: 0, localOnly: false, paymentEnvironment: "TEST", paymentMethod: "card" };
+      }
+      throw new Error(`Unexpected RPC after environment refusal: ${name}`);
+    }, () => { throw new Error("A provider request was sent for a mismatched order"); });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(handler, "payment-cancel", input, headers);
+      assertEqual(result.response.status, 409, `${scenario} must be refused`);
+    }, LIVE_RUNTIME);
+    assertEqual(claims.length, 1, `${scenario} claim count`);
+    assertEqual(claims[0].p_key_environment, "LIVE", "server key environment, not a request field, is sent");
+    assert(!rpcs.includes("claim_payment_cancellation_v1"), "Edge must not call the unguarded claim");
+    assert(!rpcs.includes("finalize_payment_cancellation_v1") && !rpcs.includes("fail_payment_cancellation_v1"),
+      "a refused environment must not book a cancellation outcome");
+  }
+
+  // Matching TEST order + TEST runtime (mock provider) still cancels normally.
+  let finalized = false;
+  const ok = rpcOnlyResponder((name, body) => {
+    if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+    if (name === "claim_payment_cancellation_env_v1") {
+      assertEqual(body.p_key_environment, "TEST", "mock runtime is TEST");
+      return { status: "cancel_requested", paymentKey: "mock-card-payment-key", cancelAmount: 18_000,
+        canceledAmountBefore: 0, localOnly: false, paymentEnvironment: "TEST", paymentMethod: "card" };
+    }
+    if (name === "finalize_payment_cancellation_v1") { finalized = true; return { status: "canceled" }; }
+    throw new Error(`Unexpected RPC: ${name}`);
+  });
+  await withEdgeMocks(ok, async () => {
+    const result = await invokeJson(handler, "payment-cancel", { ...input, mockScenario: "success" }, headers);
+    assertEqual(result.response.status, 200, "matching environment cancels");
+  });
+  assert(finalized, "matching environment cancellation finalized");
+});
+
+Deno.test("reconcile-payments sends only same-environment jobs to the provider and defers UNKNOWN with a reason", async () => {
+  const handler = await edgeHandler("reconcile-payments");
+  const secret = "reconcile-secret-fixture-at-least-32-bytes";
+  const job = (orderNo: string, paymentEnvironment: string) => ({
+    paymentId: crypto.randomUUID(), leaseToken: crypto.randomUUID(), orderNo,
+    paymentKey: `mock-${orderNo.toLowerCase()}`, amount: 18_000, orderStatus: "payment_auth_started",
+    paymentStatus: "in_progress", paymentMethod: "card", hasActiveCancel: false, paymentEnvironment,
+  });
+  const jobs = [job("RB-ENV-UNKNOWN", "UNKNOWN"), job("RB-ENV-LIVE", "LIVE"), job("RB-ENV-TEST", "TEST")];
+  const completions = new Map<string, Record<string, unknown>>();
+  let claimBody: Record<string, unknown> = {};
+  const responder = rpcOnlyResponder((name, body) => {
+    if (name === "claim_payment_reconciliation_env_v1") { claimBody = body; return jobs; }
+    if (name === "complete_payment_reconciliation_v1") {
+      const found = jobs.find((entry) => entry.paymentId === body.p_payment_id);
+      completions.set(String(found?.orderNo), body);
+      return null;
+    }
+    throw new Error(`Unexpected RPC in reconciliation: ${name}`);
+  });
+  await withEdgeMocks(responder, async () => {
+    const result = await invokeJson(handler, "reconcile-payments", { limit: 10 }, { "x-reball-reconcile-secret": secret });
+    assertEqual(result.response.status, 200, "reconciliation run");
+    assertEqual(result.payload.deferred, 2, "UNKNOWN and LIVE jobs deferred under a TEST key");
+  }, { PAYMENT_RECONCILE_SECRET: secret });
+  assertEqual(claimBody.p_key_environment, "TEST", "claim is scoped to the server key environment");
+  assertEqual(completions.get("RB-ENV-UNKNOWN")?.p_error_code, "PAYMENT_ENVIRONMENT_UNKNOWN", "UNKNOWN reason");
+  assertEqual(completions.get("RB-ENV-UNKNOWN")?.p_next_seconds, 3600, "UNKNOWN deferred");
+  assertEqual(completions.get("RB-ENV-LIVE")?.p_error_code, "PAYMENT_ENVIRONMENT_MISMATCH", "mismatch reason");
+  // The matching job reached the (mock) provider: mock GET omits orderId, so it fails the binding check.
+  assertEqual(completions.get("RB-ENV-TEST")?.p_error_code, "RECONCILE_PROVIDER_MISMATCH", "matching job reached provider");
+});
+
+Deno.test("admin-shipping lets only the guarded RPC decide shippable environments", async () => {
+  const handler = await edgeHandler("admin-shipping");
+  for (const [runtime, allowTest] of [["production", false], ["test", true]] as const) {
+    const bodies: Record<string, unknown>[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+      if (name === "admin_update_shipping_env_v1") { bodies.push(body); return RBENV_ERROR; }
+      throw new Error(`Unexpected RPC in shipping: ${name}`);
+    }, adminOther());
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(handler, "admin-shipping", {
+        orderId: "20000000-0000-4000-8000-000000000001", status: "shipping_ready",
+      }, { authorization: "Bearer owner-token" });
+      assertEqual(result.response.status, 409, "TEST/UNKNOWN shipment refused");
+    }, { DENO_ENV: runtime });
+    assertEqual(bodies[0]?.p_allow_test, allowTest, `${runtime} allow_test flag`);
+  }
+});
+
+Deno.test("admin payloads label payment environment and exclude TEST/UNKNOWN from revenue, shipping and cancel", async () => {
+  const orders = [
+    { id: "30000000-0000-4000-8000-000000000001", order_no: "RB-LIVE-1", status: "paid", payment_environment: "LIVE", total_krw: 10_000 },
+    { id: "30000000-0000-4000-8000-000000000002", order_no: "RB-TEST-1", status: "paid", payment_environment: "TEST", total_krw: 20_000 },
+    { id: "30000000-0000-4000-8000-000000000003", order_no: "RB-OLD-1", status: "paid", payment_environment: "UNKNOWN", total_krw: 40_000 },
+  ];
+  const now = new Date().toISOString();
+  const pay = (env: string, amount: number) => ({ approved_amount: amount, approved_at: now, orders: { payment_environment: env } });
+  const refund = (env: string, amount: number) => ({ cancel_amount: amount, refund_status: "completed", completed_at: now, payments: { orders: { payment_environment: env } } });
+  const urls: URL[] = [];
+  const responder = rpcOnlyResponder((name) => {
+    if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+    if (name === "admin_order_latest_payments_v1" || name === "admin_order_notes_page_v1") return [];
+    throw new Error(`Unexpected RPC in admin views: ${name}`);
+  }, adminOther((url) => {
+    urls.push(url);
+    if (url.pathname === "/rest/v1/orders") return orders;
+    if (url.pathname === "/rest/v1/payments") return [pay("LIVE", 10_000), pay("TEST", 20_000), pay("UNKNOWN", 40_000)];
+    if (url.pathname === "/rest/v1/payment_refunds") return [refund("LIVE", 1_000), refund("TEST", 2_000), refund("UNKNOWN", 4_000)];
+    if (url.pathname === "/rest/v1/product_variants" || url.pathname === "/rest/v1/order_events") return [];
+    return undefined;
+  }));
+  await withEdgeMocks(responder, async () => {
+    const auth = { authorization: "Bearer owner-token" };
+    const page = await invokeJson(adminOrdersPageHandler, "admin-orders-page?scope=orders", {}, auth, "GET");
+    assertEqual(page.response.status, 200, "orders page");
+    const rows = page.payload.orders as Array<Record<string, unknown>>;
+    assertEqual(rows.map((row) => row.paymentEnvironment), ["LIVE", "TEST", "UNKNOWN"], "each order is labelled");
+    assertEqual(rows.map((row) => row.canCancel), [true, false, false], "only LIVE orders are cancelable under a LIVE key");
+
+    await invokeJson(adminOrdersPageHandler, "admin-orders-page?scope=shipping", {}, auth, "GET");
+    const shippingQuery = urls.filter((url) => url.pathname === "/rest/v1/orders").at(-1);
+    assertEqual(shippingQuery?.searchParams.get("payment_environment"), "in.(LIVE)", "shipping list is LIVE only in production");
+
+    const consoleOrders = await invokeJson(adminConsoleHandler, "admin-console?view=orders", {}, auth, "GET");
+    const consoleRows = consoleOrders.payload.orders as Array<Record<string, unknown>>;
+    assertEqual(consoleRows.map((row) => row.paymentEnvironment), ["LIVE", "TEST", "UNKNOWN"], "console orders labelled");
+    assertEqual(consoleRows.map((row) => row.canCancel), [true, false, false], "console cancel follows environment");
+
+    const dashboard = await invokeJson(adminConsoleHandler, "admin-console?view=dashboard", {}, auth, "GET");
+    const metrics = dashboard.payload.metrics as Record<string, unknown>;
+    assertEqual(metrics.grossTodayKrw, 10_000, "gross revenue is LIVE only");
+    assertEqual(metrics.refundsTodayKrw, 1_000, "refund settlement is LIVE only");
+    assertEqual(metrics.netTodayKrw, 9_000, "net revenue is LIVE only");
+    assertEqual(metrics.paidTodayCount, 1, "paid count is LIVE only");
+    assertEqual(metrics.pendingShipping, 1, "TEST/UNKNOWN never pending shipment in production");
+    assertEqual([metrics.testOrders, metrics.unclassifiedOrders], [1, 1], "excluded orders stay visible");
+  }, LIVE_RUNTIME);
 });

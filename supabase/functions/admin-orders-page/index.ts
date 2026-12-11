@@ -6,6 +6,7 @@ import {
   publicErrorResponse,
   safeLog,
 } from "../_shared/http.ts";
+import { paymentKeyEnvironmentOrNull, shippablePaymentEnvironments } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, serviceSelect, sessionUser } from "../_shared/supabase.ts";
 
@@ -81,6 +82,7 @@ function orderSearchText(order: AnyRow, canOrderPii: boolean, scope: OrderScope)
 function applyScopeStatus(params: URLSearchParams, scope: OrderScope, requestedStatus: string): void {
   if (scope === "shipping") {
     params.set("status", SHIPPING_STATUSES);
+    params.set("payment_environment", `in.(${shippablePaymentEnvironments().join(",")})`);
     return;
   }
   if (scope === "returns") {
@@ -185,7 +187,7 @@ Deno.serve(async (req: Request) => {
     const requestedStatus = cleanString(url.searchParams.get("status"), 40).toLowerCase();
     const query = normalizedSearch(url.searchParams.get("q"));
 
-    const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at";
+    const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,payment_environment,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at";
     const fullOrderSelect = `${safeOrderSelect},profile_id,address_snapshot,shipping_carrier,tracking_number,shipped_at,delivered_at,order_items(product_name,variant_name,unit_price_krw,qty,line_total_krw)`;
     const pageResult = await pagedOrders({
       select: canOrderPii ? fullOrderSelect : safeOrderSelect,
@@ -226,6 +228,7 @@ Deno.serve(async (req: Request) => {
       notes.get(id)?.push(event);
     }
     const cancelableStatuses = new Set(["payment_auth_started", "waiting_for_deposit", "paid", "partially_canceled"]);
+    const keyEnvironment = paymentKeyEnvironmentOrNull();
 
     return jsonResponse(req, {
       roles, canPayments, canOrderPii, scope, page, pageSize,
@@ -238,7 +241,9 @@ Deno.serve(async (req: Request) => {
         piiRedacted: !canOrderPii,
         payment: paymentMap.get(String(order.id)) || null,
         notes: canOrderPii ? notes.get(String(order.id)) || [] : [],
-        canCancel: canPayments && cancelableStatuses.has(String(order.status)),
+        paymentEnvironment: String(order.payment_environment || "UNKNOWN"),
+        canCancel: canPayments && cancelableStatuses.has(String(order.status))
+          && Boolean(keyEnvironment) && order.payment_environment === keyEnvironment,
       })),
     });
   } catch (error) {

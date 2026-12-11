@@ -21,6 +21,7 @@ import {
 import {
   normalizedProviderResult,
   paymentConfirmationDisposition,
+  paymentKeyEnvironment,
   paymentProvider,
 } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
@@ -138,6 +139,11 @@ Deno.serve(async (req: Request) => {
 
     attemptKey = `confirm_${await sha256Hex(`${orderNo}:${paymentKeyHash}`)}`;
     const requestHash = await sha256Hex(stableStringify({ orderNo, paymentKeyHash, amount }));
+    // Never confirm an UNKNOWN or other-environment order with this server key.
+    await rpc("assert_order_payment_environment_v1", {
+      p_order_no: orderNo,
+      p_key_environment: paymentKeyEnvironment(),
+    });
     const claim = await rpc<Record<string, unknown>>("claim_payment_confirmation_v1", {
       p_order_no: orderNo,
       p_actor_user_id: user?.id || null,

@@ -118,7 +118,7 @@ test("daily dashboard accounting keeps canceled same-day approvals in gross and 
 
 test("payment-only operators receive financial order fields without customer shipping PII", () => {
   assert.match(adminConsole, /ORDER_PII_ROLES/);
-  assert.match(adminConsole, /const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at"/);
+  assert.match(adminConsole, /const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,payment_environment,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at"/);
   assert.match(adminConsole, /select: canOrderPii \? fullOrderSelect : safeOrderSelect/);
   assert.match(adminConsole, /piiRedacted: !canOrderPii/);
   assert.match(adminConsole, /canOrderPii\s*\? serviceSelect<AnyRow\[\]>/);

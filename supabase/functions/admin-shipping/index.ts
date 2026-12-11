@@ -1,4 +1,4 @@
-import { HttpError, cleanString, isUuid } from "../_shared/core.ts";
+import { HttpError, cleanString, isExplicitNonProductionRuntime, isUuid } from "../_shared/core.ts";
 import {
   assertAllowedOrigin,
   jsonResponse,
@@ -60,12 +60,14 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(400, "SHIPPING_TRACKING_REQUIRED", "발송 처리에는 택배사와 송장번호가 필요합니다.");
     }
 
-    const result = await rpc("admin_update_shipping_v1", {
+    // TEST and UNKNOWN orders never ship in production; the wrapper rolls the update back.
+    const result = await rpc("admin_update_shipping_env_v1", {
       p_actor_user_id: user.id,
       p_order_id: orderId,
       p_target_status: status,
       p_shipping_carrier: carrier || null,
       p_tracking_number: trackingNumber || null,
+      p_allow_test: isExplicitNonProductionRuntime(),
     });
     return jsonResponse(req, { order: result });
   } catch (error) {

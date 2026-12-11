@@ -16,7 +16,7 @@ import {
   readJson,
   safeLog,
 } from "../_shared/http.ts";
-import { assertMockPaymentProviderAllowed } from "../_shared/payments.ts";
+import { assertMockPaymentProviderAllowed, paymentKeyEnvironment } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, serviceSelect, sessionUser } from "../_shared/supabase.ts";
 
@@ -84,14 +84,25 @@ async function recoverExistingOrder(idempotencyKey: string, user: SessionUser): 
   if (!order) return null;
 
   const status = cleanString(order.status, 40).toLowerCase();
+  const paymentEnvironment = await stampPaymentEnvironment(orderNo);
   return {
     ...order,
+    paymentEnvironment,
     duplicate: true,
     recovered: true,
     lookupToken: guestLookupToken,
     guestLookupToken,
     skipPayment: status !== "payment_ready",
   };
+}
+
+// Stamps a fresh order with the configured server key environment. The RPC refuses to classify
+// an older UNKNOWN order or to flip TEST/LIVE, so a retry can never relabel legacy orders.
+function stampPaymentEnvironment(orderNo: unknown): Promise<string> {
+  return serviceDatabase.rpc<string>("stamp_order_payment_environment_v1", {
+    p_order_no: cleanString(orderNo, 64),
+    p_key_environment: paymentKeyEnvironment(),
+  });
 }
 
 Deno.serve(async (req: Request) => {
@@ -134,6 +145,8 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
     }
     if (providerName === "mock") assertMockPaymentProviderAllowed();
+    // Fail before reserving stock when the server key environment cannot be determined.
+    paymentKeyEnvironment();
 
     const fingerprint = await sha256Hex(stableStringify({ items, address, paymentMethod, providerName, profileId: user?.id || null }));
     let guestLookupToken: string | null = null;
@@ -166,6 +179,7 @@ Deno.serve(async (req: Request) => {
       }
       throw error;
     }
+    const paymentEnvironment = await stampPaymentEnvironment(order.orderNo);
 
     const successUrl = Deno.env.get("TOSS_SUCCESS_URL") || "";
     const failUrl = Deno.env.get("TOSS_FAIL_URL") || "";
@@ -191,6 +205,7 @@ Deno.serve(async (req: Request) => {
       : null;
     return jsonResponse(req, {
       ...order,
+      paymentEnvironment,
       lookupToken: guestLookupToken,
       guestLookupToken,
       payment,

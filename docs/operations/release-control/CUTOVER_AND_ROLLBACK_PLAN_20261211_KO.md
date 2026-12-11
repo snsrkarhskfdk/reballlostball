@@ -17,8 +17,8 @@
 선행 조건: ① PG 승인 ② 비용안 확정·Pro 전환 ③ 새 백업 성공 ④ 격리 환경에서 후보 Edge 17개 + 후보 프런트 시험 통과 ⑤ LIVE 키 준비(사용자) ⑥ 후보 SHA 하나로 고정, 정확 SHA의 Full QA 성공.
 
 1. 롤백 세트 저장: 현 운영 Edge 19개 소스, 현 Edge 비밀 이름 목록, Vercel 환경 변수 이름 목록, 운영 프런트 `dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd`.
-2. 후보 Edge 17개를 같은 SHA에서 배포(비밀은 아직 TEST). 배포 직후 읽기 전용 확인과 TEST 결제 1건(별도 승인)으로 새 Edge + 새 DB 호환 확인. `site`·`site-header-test`는 소비자 감사 전까지 건드리지 않는다.
-3. 사용자가 직접: Supabase Edge Secrets에 LIVE `TOSS_SECRET_KEY`, Vercel에 `TOSS_CLIENT_KEY=live_ck_…`와 운영 Turnstile 키 입력. 한쪽만 LIVE이면 결제는 실패하지만 돈은 움직이지 않는다. 두 쪽을 같은 작업 시간에 바꾼다.
+2. **(12-11 정정)** 후보 Edge는 운영 런타임에서 `live_sk_` 키가 아니면 결제를 거부한다(원본 코드 `TossPaymentsProvider`의 LIVE 키 강제, 격리 코드의 `paymentKeyEnvironment()`도 같음). 따라서 **TEST 비밀로 운영에 후보 Edge를 먼저 배포할 수 없다**(배포하면 지금의 TEST 결제창이 503). 후보 Edge의 호환·동작 실증은 격리 환경(`DENO_ENV=test`)에서만 한다. 격리 환경이 없으면 운영 배포 시점이 곧 첫 실증이므로 별도 승인 사항으로 올린다.
+3. 사용자가 직접 입력: Supabase Edge Secrets에 LIVE `TOSS_SECRET_KEY`, Vercel에 `TOSS_CLIENT_KEY=live_ck_…`와 운영 Turnstile 키. **Edge 17개 배포 + migration(서울 리전, TEST/LIVE 격리) 적용 + LIVE 비밀 입력 + 프런트 배포를 하나의 작업 시간대에** 한다. 중간 상태에서는 결제가 실패하지만 돈은 움직이지 않는다. 격리 migration 적용 직후 기존 주문 9건은 UNKNOWN이 되어 매출·배송·환불·정산에서 빠진다. 토스 콘솔 대조 후 `admin_classify_order_payment_environment_v1`로 분류한다(승인 후).
 4. 후보 프런트를 운영에 배포(`reviewNotice` 제거 포함). 빌드가 실패하면 키가 빠진 것이므로 키를 확인한다.
 5. 별도 승인 후 실결제 1건 → 즉시 환불. 정산 크론 로그와 주문·결제 상태 대조.
 6. 이상이 있으면 아래 롤백.

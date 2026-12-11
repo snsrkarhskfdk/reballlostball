@@ -12,6 +12,7 @@ import { jsonResponse, publicErrorResponse, readJson, safeLog } from "../_shared
 import {
   normalizedProviderResult,
   normalizeRefundReceiveAccount,
+  paymentKeyEnvironment,
   paymentProvider,
 } from "../_shared/payments.ts";
 import { rpc } from "../_shared/supabase.ts";
@@ -33,6 +34,7 @@ type ReconcileJob = {
   canceledAmountBefore?: number;
   cancelReconcileAttempts?: number;
   paymentReconcileAttempts?: number;
+  paymentEnvironment?: string;
 };
 
 type NormalizedProviderPayment = ReturnType<typeof normalizedProviderResult>;
@@ -143,11 +145,14 @@ Deno.serve(async (req: Request) => {
     const body = await readJson(req, 4 * 1024);
     const requestedLimit = Number(body.limit ?? 10);
     const limit = Number.isSafeInteger(requestedLimit) ? Math.max(1, Math.min(25, requestedLimit)) : 10;
-    const jobs = await rpc<ReconcileJob[]>("claim_payment_reconciliation_v1", {
+    const provider = paymentProvider();
+    const keyEnvironment = paymentKeyEnvironment();
+    // UNKNOWN and other-environment jobs are deferred in SQL with an operator-visible reason.
+    const jobs = await rpc<ReconcileJob[]>("claim_payment_reconciliation_env_v1", {
       p_limit: limit,
       p_lease_seconds: 300,
+      p_key_environment: keyEnvironment,
     });
-    const provider = paymentProvider();
     let reconciled = 0;
     let deferred = 0;
     let failed = 0;
@@ -157,6 +162,12 @@ Deno.serve(async (req: Request) => {
       const paymentKey = cleanString(job.paymentKey, 200);
       const amount = Number(job.amount);
       try {
+        if (job.paymentEnvironment !== keyEnvironment) {
+          await finish(job, 3600, job.paymentEnvironment === "UNKNOWN"
+            ? "PAYMENT_ENVIRONMENT_UNKNOWN" : "PAYMENT_ENVIRONMENT_MISMATCH");
+          deferred += 1;
+          continue;
+        }
         if (!job.paymentId || !job.leaseToken || !orderNo || paymentKey.length < 6
             || !Number.isSafeInteger(amount) || amount < 1) {
           throw new HttpError(422, "INVALID_RECONCILE_JOB", "Invalid reconciliation job");

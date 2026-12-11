@@ -86,7 +86,7 @@ export async function rpc<T = unknown>(name: string, body: Record<string, unknow
     const upstreamCode = cleanString(error?.code, 40);
     const transient = response.status >= 500 || TRANSIENT_DATABASE_CODES.has(upstreamCode);
     const status = upstreamCode === "42501" ? 403
-      : upstreamCode === "23505" ? 409
+      : upstreamCode === "23505" || upstreamCode === "RBENV" ? 409
       : upstreamCode === "22023" ? 400
       : transient ? 503
       : 422;

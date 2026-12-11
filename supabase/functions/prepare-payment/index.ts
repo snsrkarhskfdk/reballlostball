@@ -14,7 +14,7 @@ import {
   readJson,
   safeLog,
 } from "../_shared/http.ts";
-import { assertMockPaymentProviderAllowed, tossClientKey } from "../_shared/payments.ts";
+import { assertMockPaymentProviderAllowed, paymentKeyEnvironment, tossClientKey } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, sessionUser } from "../_shared/supabase.ts";
 
@@ -96,6 +96,11 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(409, "ORDER_NOT_PAYMENT_READY", "현재 결제할 수 없는 주문입니다.");
     }
     if (order.paymentProvider === "mock") assertMockPaymentProviderAllowed();
+    // An UNKNOWN or other-environment order must not start a payment with this key.
+    await rpc("assert_order_payment_environment_v1", {
+      p_order_no: orderNo,
+      p_key_environment: paymentKeyEnvironment(),
+    });
 
     const clientKey = order.paymentProvider === "toss_payments" ? tossClientKey() : "";
 

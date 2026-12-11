@@ -18,6 +18,7 @@ import {
 import {
   normalizedProviderResult,
   normalizeRefundReceiveAccount,
+  paymentKeyEnvironment,
   paymentProvider,
 } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
@@ -54,9 +55,12 @@ Deno.serve(async (req: Request) => {
     if (!user && !guestTokenHash) throw new HttpError(403, "ORDER_ACCESS_DENIED", "주문을 확인할 수 없습니다.");
     await enforceRateLimit(req, "payment_cancel", `${user?.id || guestTokenHash}:${orderNo}`, 8, 900, 900);
 
+    // Server key decides the environment; an order from the other one (or UNKNOWN) is refused
+    // in the same DB transaction as the claim, before any provider call.
+    const keyEnvironment = paymentKeyEnvironment();
     attemptKey = `cancel_${await sha256Hex(`${orderNo}:${requestId}`)}`;
     const requestHash = await sha256Hex(stableStringify({ orderNo, reason, refundAccountFingerprint }));
-    const claim = await rpc<Record<string, unknown>>("claim_payment_cancellation_v1", {
+    const claim = await rpc<Record<string, unknown>>("claim_payment_cancellation_env_v1", {
       p_order_no: orderNo,
       p_actor_user_id: user?.id || null,
       p_guest_token_hash: guestTokenHash,
@@ -64,6 +68,7 @@ Deno.serve(async (req: Request) => {
       p_request_hash: requestHash,
       p_reason: reason,
       p_sensitive_request_ciphertext: sensitiveRequestCiphertext,
+      p_key_environment: keyEnvironment,
     });
     if (new Set(["succeeded", "partially_succeeded"]).has(String(claim.attemptStatus)) || claim.status === "canceled") {
       return jsonResponse(req, {
@@ -79,6 +84,9 @@ Deno.serve(async (req: Request) => {
       && new Set(["done", "partial_canceled"]).has(String(claim.paymentStatus));
     if (requiresRefundAccount && !refundReceiveAccount) {
       throw new HttpError(400, "REFUND_ACCOUNT_REQUIRED", "입금 완료된 가상계좌 결제는 환불 계좌가 필요합니다.");
+    }
+    if (claim.paymentEnvironment !== keyEnvironment) {
+      throw new HttpError(409, "PAYMENT_ENVIRONMENT_MISMATCH", "결제 환경이 확인되지 않은 주문은 취소할 수 없습니다.");
     }
     let safePayload: Record<string, unknown> = {};
     if (claim.localOnly !== true) {

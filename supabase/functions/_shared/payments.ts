@@ -49,6 +49,32 @@ export function assertMockPaymentProviderAllowed(): void {
   }
 }
 
+export type PaymentEnvironment = "TEST" | "LIVE";
+
+// Server-side only: derived from the configured Toss SECRET key prefix, never from a request.
+// Production runtimes accept only live_* keys (see TossPaymentsProvider), so they are LIVE.
+export function paymentKeyEnvironment(): PaymentEnvironment {
+  const provider = cleanString(Deno.env.get("PAYMENT_PROVIDER") || "toss_payments", 40).toLowerCase();
+  if (provider === "mock") {
+    assertMockPaymentProviderAllowed();
+    return "TEST";
+  }
+  const secretKey = Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "";
+  if (/^live_g?sk_/.test(secretKey)) return "LIVE";
+  if (/^test_g?sk_/.test(secretKey) && isExplicitNonProductionRuntime()) return "TEST";
+  throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+}
+
+// For read-only admin views: an unconfigured key must not break the console.
+export function paymentKeyEnvironmentOrNull(): PaymentEnvironment | null {
+  try { return paymentKeyEnvironment(); } catch { return null; }
+}
+
+// LIVE only; TEST orders ship only in an explicitly non-production runtime. UNKNOWN never.
+export function shippablePaymentEnvironments(): PaymentEnvironment[] {
+  return isExplicitNonProductionRuntime() ? ["LIVE", "TEST"] : ["LIVE"];
+}
+
 export interface PaymentProvider {
   name: "toss_payments" | "mock";
   confirm(input: { paymentKey: string; orderId: string; amount: number; idempotencyKey: string; scenario?: string }): Promise<ProviderPayment>;

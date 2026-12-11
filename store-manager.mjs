@@ -139,6 +139,13 @@ function statusBadgeClass(value) {
   return "";
 }
 
+// Every order shows its payment environment; TEST/UNKNOWN are never real revenue or shippable.
+function paymentEnvironmentBadge(order) {
+  const env = String(order?.paymentEnvironment || order?.payment_environment || "UNKNOWN");
+  const view = { LIVE: ["", "LIVE"], TEST: ["sm-badge--warn", "TEST 결제"] }[env] || ["sm-badge--bad", "결제환경 미확인"];
+  return `<span class="sm-badge ${view[0]}" data-payment-environment="${escapeHtml(env)}">${escapeHtml(view[1])}</span>`;
+}
+
 function addressValue(order) {
   const a = order?.address_snapshot || {};
   return {
@@ -280,7 +287,7 @@ function renderDashboard() {
 
   const recent = state.dashboard?.recentOrders || [];
   $("[data-recent-orders]").innerHTML = recent.length ? `<div class="sm-mini-orders">${recent.map((order) => `
-    <div class="sm-mini-order"><b>${escapeHtml(order.order_no)}</b><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span><span>₩${money.format(Number(order.total_krw) || 0)}</span></div>`).join("")}</div>` : '<div class="sm-empty">최근 주문이 없습니다.</div>';
+    <div class="sm-mini-order"><b>${escapeHtml(order.order_no)}</b><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}<span>₩${money.format(Number(order.total_krw) || 0)}</span></div>`).join("")}</div>` : '<div class="sm-empty">최근 주문이 없습니다.</div>';
 
   const checks = [
     ["결제 복구 경고", Number(metrics.paymentAlerts || 0), "건"],
@@ -543,7 +550,7 @@ function renderAllOrders() {
   list.innerHTML = orders.map((order) => {
     const address = addressValue(order);
     return `<article class="sm-order" data-order-id="${escapeHtml(order.id)}" data-order-no="${escapeHtml(order.order_no)}">
-      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · 총 ₩${money.format(Number(order.total_krw) || 0)} · 환불 ₩${money.format(Number(order.refund_amount) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span></div>
+      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · 총 ₩${money.format(Number(order.total_krw) || 0)} · 환불 ₩${money.format(Number(order.refund_amount) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}</div>
       <div class="sm-order-grid">
         <div class="sm-order-box"><b>${escapeHtml(address.name || "수취인 미입력")}</b> · ${escapeHtml(address.phone)}<br>${escapeHtml(address.zip)} ${escapeHtml(address.road)} ${escapeHtml(address.detail)}${address.memo ? `<br><span class="sm-muted">메모: ${escapeHtml(address.memo)}</span>` : ""}</div>
         <div class="sm-order-box">${orderItemsHtml(order)}</div>
@@ -618,7 +625,7 @@ function renderShipping() {
     const isShipped = order.status === "shipped";
     const canReady = order.status === "paid";
     return `<article class="sm-order" data-order-id="${escapeHtml(order.id)}">
-      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · ₩${money.format(Number(order.total_krw) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span></div>
+      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · ₩${money.format(Number(order.total_krw) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}</div>
       <div class="sm-order-grid"><div class="sm-order-box"><b>${escapeHtml(a.name || "수취인 미입력")}</b> · ${escapeHtml(a.phone)}<br>${escapeHtml(a.road)} ${escapeHtml(a.detail)}</div><div class="sm-order-box">${orderItemsHtml(order)}</div><div class="sm-order-box">${paymentBoxHtml(order)}</div></div>
       ${isDelivered ? `<div class="sm-order-meta" style="margin-top:12px">배송완료 · ${escapeHtml(order.shipping_carrier || "")} ${escapeHtml(order.tracking_number || "")}</div>` : `<div class="sm-shipping-form">
         <select class="sm-select" name="carrier">${["CJ대한통운","한진택배","롯데택배","우체국택배","로젠택배","경동택배"].map((carrier) => `<option ${order.shipping_carrier === carrier ? "selected" : ""}>${carrier}</option>`).join("")}</select>
