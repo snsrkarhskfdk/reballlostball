@@ -1,0 +1,48 @@
+diff --git a/docs/operations/release-control/tools/R07_backup_export.ps1 b/docs/operations/release-control/tools/R07_backup_export.ps1
+--- a/docs/operations/release-control/tools/R07_backup_export.ps1
++++ b/docs/operations/release-control/tools/R07_backup_export.ps1
+@@ -4,3 +4,4 @@
+ Run this yourself in your own PowerShell window (not through an agent):
+-  powershell -NoProfile -File .\R07_backup_export.ps1 -PgBin "C:\Tools\pgsql\bin"
++  powershell -NoProfile -File .\R07_backup_export.ps1 -PgBin "C:\Tools\pgsql\bin" -SslRootCert "C:\Private\supabase-ca.crt"
++  Use the CA downloaded from the authenticated Supabase database settings. No TLS fallback.
+ 
+@@ -15,3 +16,4 @@
+ param(
+-  [Parameter(Mandatory = $true)][string]$PgBin,
++  [Parameter(Mandatory = $true)][string]$PgBin,
++  [Parameter(Mandatory = $true)][string]$SslRootCert,
+   [string]$OutDir = (Join-Path $env:USERPROFILE 'REBALL_R07_BACKUP')
+@@ -25,3 +27,3 @@
+ # Run in a fresh, dedicated console. Do not accept libpq target overrides or inherited credentials.
+-foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE') {
++foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE','PGSSLROOTCERT') {
+   if (Test-Path "Env:$name") { throw "Open a fresh PowerShell without $name" }
+@@ -79,3 +81,9 @@
+ # Never fall back to visible input or an inherited password file.
+-$secure = Read-Host -AsSecureString '운영 DB 비밀번호 (입력 내용은 화면에 표시되지 않습니다)'
++if ($SslRootCert -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local CA certificate path' }
++$SslRootCert = [IO.Path]::GetFullPath($SslRootCert)
++$caDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($SslRootCert))
++if ($caDrive.DriveType -ne 'Fixed') { throw 'Local fixed disk CA certificate required' }
++$ca = Get-Item -LiteralPath $SslRootCert -Force
++if ($ca.PSIsContainer -or ($ca.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ca.Length -eq 0) { throw 'Valid local CA certificate file required' }
++$secure = Read-Host -AsSecureString '운영 DB 비밀번호 (입력 내용은 화면에 표시되지 않습니다)'
+ try {
+@@ -82,3 +90,4 @@
+   if (-not $secure -or $secure.Length -eq 0) { throw 'Password required' }
+-  $env:PGSSLMODE = 'require'
++  $env:PGSSLMODE = 'verify-full'
++  $env:PGSSLROOTCERT = $SslRootCert
+   $env:PGGSSENCMODE = 'disable'
+@@ -100,3 +109,3 @@
+   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+-  Remove-Item Env:PGSSLMODE, Env:PGGSSENCMODE, Env:PGOPTIONS -ErrorAction SilentlyContinue
++  Remove-Item Env:PGSSLMODE, Env:PGGSSENCMODE, Env:PGOPTIONS, Env:PGSSLROOTCERT -ErrorAction SilentlyContinue
+   if ($secure) { $secure.Dispose() }
+@@ -118,3 +127,4 @@
+   storage = 'Local NTFS, EFS-encrypted folder, current-user-only ACL'
+-  production_changed = $false
++  tls_client_mode = 'verify-full'
++  production_changed = $false
+ } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $receipt
