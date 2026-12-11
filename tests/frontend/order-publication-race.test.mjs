@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
-import { normalizeServerOrder } from "../../src/frontend/commerce/order-client.mjs";
+import { normalizeServerOrder, publishOrderResponse } from "../../src/frontend/commerce/order-client.mjs";
 
 const app = readFileSync(new URL("../../app.js", import.meta.url), "utf8");
 function production(start, end) {
@@ -21,7 +21,7 @@ function harness(userId = "A") {
     checkoutBusy: false, checkoutIdempotencyKey: "", paymentRequestState: "idle",
   };
   const context = createContext({
-    state, console, normalizeServerOrder, SUPABASE_URL: "http://127.0.0.1:1", SUPABASE_KEY: "synthetic",
+    state, console, normalizeServerOrder, publishOrderResponse, SUPABASE_URL: "http://127.0.0.1:1", SUPABASE_KEY: "synthetic",
     checkoutCustomerFromForm: () => ({ receiverName: "Alpha private", receiverPhone: "01000000001" }),
     isCheckoutCustomerValid: () => true, orderLinePayload: () => [{ variantId: "synthetic", qty: 1 }],
     renderCheckout: () => { effects.renders += 1; }, syncCheckoutSubmitState: () => {},

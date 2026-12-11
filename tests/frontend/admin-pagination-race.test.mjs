@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm";
 const source = readFileSync(new URL("../../src/frontend/admin/store-manager-pagination.mjs", import.meta.url), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function harness() {
+function harness(timeout = 15000) {
   const requests = [], events = [];
   let visibleScope = "orders";
   const context = createContext({
@@ -22,11 +22,12 @@ function harness() {
       },
     },
     window: { addEventListener() {}, dispatchEvent: (event) => events.push(event.detail) },
-    fetch: (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject })),
+    fetch: (url, { signal }) => new Promise((resolve, reject) => requests.push({ url, resolve, reject, signal })),
   });
-  runInContext(source, context);
+  runInContext(source.replace("15_000", String(timeout)), context);
   return {
     requests, events,
+    run: code => runInContext(code, context),
     read: () => context.fetch("https://shop.example/functions/v1/admin-console?view=orders"),
     show: (scope) => { visibleScope = scope; },
   };
@@ -113,4 +114,57 @@ test("a tab replacement superseded by another read returns the final tab dataset
   assert.equal((await (await c).json()).orders[0].marker, "returns");
   h.requests[1].resolve(response("shipping"));
   assert.equal((await (await a).json()).orders[0].marker, "returns");
+});
+
+test("a dashboard refresh cannot overwrite newer scoped orders", async () => {
+  const h = harness();
+  h.show("");
+  const background = h.read();
+  h.show("shipping");
+  const latest = h.read();
+  h.requests[1].resolve(response("scoped"));
+  await latest;
+  h.requests[0].resolve(response("dashboard"));
+  assert.equal((await (await background).json()).orders[0].marker, "scoped");
+});
+
+test("failed Next, Previous and broken JSON never commit a new page", async () => {
+  const h = harness();
+  h.run("Object.assign(scopes.orders, { page: 2, hasMore: true })");
+  for (const [i, page] of [3, 1, 3].entries()) {
+    h.run(`scopes.orders.requestedPage = ${page}`);
+    const read = h.read();
+    assert.equal(new URL(h.requests[i].url).searchParams.get("page"), String(page));
+    if (i === 0) { h.requests[i].resolve(new Response("{}", { status: 503 })); await read; }
+    if (i === 1) { h.requests[i].reject(new Error("offline")); await assert.rejects(read, /offline/); }
+    if (i === 2) { h.requests[i].resolve(new Response("{")); await assert.rejects(read); }
+    assert.equal(h.events.at(-1).page, 2);
+    assert.equal(h.events.at(-1).hasMore, true);
+    assert.equal(h.events.at(-1).pending, false);
+    assert.equal(h.run("scopes.orders.requestedPage"), null);
+  }
+});
+
+test("a filter supersedes the old page even before the debounce expires", async () => {
+  const h = harness();
+  h.run("scopes.orders.page = 3");
+  const stale = h.read();
+  h.run('resetScopeToFirstPage("orders")');
+  h.requests[0].resolve(response("old", 3));
+  await assert.rejects(stale, { code: "FILTER_SUPERSEDED" });
+  const fresh = h.read();
+  assert.equal(new URL(h.requests[1].url).searchParams.get("page"), "1");
+  h.requests[1].resolve(response("new"));
+  await fresh;
+});
+
+test("admin deadline covers a stalled response body and clears pending", async () => {
+  const h = harness(25);
+  const request = h.read();
+  const { signal, resolve } = h.requests[0];
+  resolve(new Response(new ReadableStream({ start(stream) {
+    signal.addEventListener("abort", () => stream.error(signal.reason), { once: true });
+  } })));
+  await assert.rejects(request, /시간이 초과/);
+  assert.equal(h.events.at(-1).pending, false);
 });

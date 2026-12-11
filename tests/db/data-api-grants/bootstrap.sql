@@ -18,10 +18,16 @@ create extension pgcrypto with schema extensions;
 set search_path = public, extensions;
 -- No table/sequence default grants: this is the restrictive fresh-DB case.
 create schema cron;
-create table cron.job (jobname text primary key, schedule text, command text);
+create table cron.job (
+  jobname text primary key, schedule text, command text,
+  jobid bigint generated always as identity, active boolean default true
+);
+create function cron.unschedule(text) returns boolean language sql as $$
+  delete from cron.job where jobname=$1 returning true
+$$;
 create function cron.schedule(text,text,text) returns bigint language plpgsql as $$
 begin
-  insert into cron.job values ($1,$2,$3)
+  insert into cron.job(jobname,schedule,command) values ($1,$2,$3)
   on conflict(jobname) do update set schedule=$2,command=$3;
   return 1;
 end $$;

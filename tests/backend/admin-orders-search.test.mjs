@@ -49,3 +49,14 @@ test("legacy snake-case address keys and missing items remain searchable without
   const legacy = { ...order, address_snapshot: { receiver_name: "박고객", receiver_phone: "010-0000-1111", road_address: "부천시 골프길" }, order_items: null };
   assert.ok(context.orderSearchText(legacy, true, "orders").includes("박고객 010-0000-1111 부천시 골프길"));
 });
+
+test("unrendered amount or status cannot crowd the matching phone off page one", () => {
+  const rows = [...Array(50).fill(order), {
+    ...order, order_no: "RB-TARGET", address_snapshot: { receiverPhone: "01012350000" },
+  }];
+  for (const scope of ["orders", "shipping"]) {
+    const filtered = rows.filter(row => context.orderSearchText(row, true, scope).includes("23500"));
+    assert.deepEqual(filtered.map(row => row.order_no), ["RB-TARGET"]);
+    assert.equal(context.orderSearchText(order, false, scope), "rb-search-0001");
+  }
+});

@@ -241,3 +241,15 @@ test("토스 SDK 로드 실패 후 재시도는 이미 종료된 script event에
   assert.equal(await second, globalThis.TossPayments);
   delete globalThis.TossPayments;
 });
+
+for (const request of [createOrderRequest, lookupGuestOrderRequest]) {
+  test(`${request.name} times out after headers and rejects a truncated 200`, async () => {
+    const config = { baseUrl: "https://store.invalid", anonKey: "fixture", timeoutMs: 15,
+      idempotencyKey: "order_1234567890abcdef" };
+    await assert.rejects(request({ ...config, fetchImpl: async (_, { signal }) =>
+      new Response(new ReadableStream({ start(stream) {
+        signal.addEventListener("abort", () => stream.error(signal.reason), { once: true });
+      } })) }, {}), /시간이 초과/);
+    await assert.rejects(request({ ...config, fetchImpl: async () => new Response('{"order":') }, {}), /응답을 확인/);
+  });
+}

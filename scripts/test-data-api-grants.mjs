@@ -1,3 +1,4 @@
+import { stripTypeScriptTypes } from 'node:module';
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -146,6 +147,26 @@ try {
   checks++;
   console.log('PASS rightful guest passes cancellation authorization (22023 at validation)');
   await client.query('rollback');
+  // Atomic provenance regression, isolated fresh loopback DB only, no provider calls.
+  await check('atomic create RPC service-only ACL', "select has_function_privilege('service_role','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') and not has_function_privilege('anon','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') and not has_function_privilege('authenticated','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') value", true);
+  await client.query('begin');
+  await client.query(await readFile('tests/db/data-api-grants/order-environment.sql', 'utf8'));
+  await client.query('rollback');
+  checks++;
+  console.log('PASS atomic order environment fixture (creation, retry, legacy UNKNOWN, audit failure rollback)');
+  await client.query('begin');
+  await client.query(await readFile('tests/db/data-api-grants/environment-lockdown.sql', 'utf8'));
+  await client.query('rollback');
+  checks++;
+  console.log('PASS payment environment and legacy writer lockdown');
+  await client.query('begin');
+  await client.query(await readFile('tests/db/data-api-grants/reconcile-scheduler.sql', 'utf8'));
+  const monitor = await readFile('docs/operations/release-control/tools/RECONCILE_MONITOR.sql', 'utf8');
+  await client.query('create temp view monitor_fixture as ' + monitor);
+  await client.query(await readFile('tests/db/data-api-grants/reconcile-monitor.sql', 'utf8'));
+  await client.query('rollback');
+  checks += 2;
+  console.log('PASS scheduler activation, request correlation and monitor faults');
   // Legacy installations retain their pre-existing grants. This is deliberately
   // not a revoke/hardening migration and must not silently change that contract.
   await client.query('begin');
@@ -158,6 +179,67 @@ try {
   assert.deepEqual((await client.query(snapshotSQL)).rows[0].value,before,'Legacy RLS/RPC/default boundaries preserved');
   checks += 2;
   await client.query('rollback');
+  // Check the named PostgREST argument contract against the actual fresh schema,
+  // not a concatenation of historical CREATE OR REPLACE statements. There are no
+  // dynamic RPC names or spread argument dictionaries in this candidate.
+  const { rows: signatures } = await client.query(`
+    select p.proname, p.proargnames[1:p.pronargs] as args,
+      p.pronargs - p.pronargdefaults as required,
+      has_function_privilege('service_role',p.oid,'EXECUTE') as service,
+      has_function_privilege('anon',p.oid,'EXECUTE') or
+        has_function_privilege('authenticated',p.oid,'EXECUTE') as exposed
+    from pg_proc p where p.pronamespace='public'::regnamespace and p.prokind='f'`);
+  let calls = 0;
+  const targets = new Set();
+  const entries = await readdir('supabase/functions', { withFileTypes: true });
+  for (const entry of entries.filter(e => e.isDirectory())) {
+    const dir = 'supabase/functions/' + entry.name;
+    for (const file of (await readdir(dir)).filter(f => f.endsWith('.ts'))) {
+      const source = stripTypeScriptTypes(await readFile(dir + '/' + file, 'utf8'))
+        .replace(/export async function rpc\s*\(/g, 'function rpcHelper(');
+      const sites = [...source.matchAll(/\brpc\s*\(\s*"([a-z0-9_]+)"\s*,\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)];
+      assert.equal(sites.length, (source.match(/\brpc\s*\(/g) || []).length, dir + '/' + file + ' dynamic call needs review');
+      for (const [, name, args] of sites) {
+        const names = [...args.matchAll(/(?:^|,)\s*(p_[a-z0-9_]+)\s*:/g)].map(m => m[1]);
+        assert.equal(new Set(names).size, names.length, name + ' duplicate arguments');
+        assert(!args.includes('...'), name + ' spread arguments require review');
+        const matches = signatures.filter(p => p.proname === name
+          && names.every(n => p.args?.includes(n))
+          && (p.args || []).slice(0, p.required).every(n => names.includes(n)));
+        assert.equal(matches.length, 1, dir + ' ' + name + ' named argument mismatch: ' + names.join(','));
+        assert(matches[0].service && !matches[0].exposed, name + ' must be service-only');
+        targets.add(name);
+        calls++;
+      }
+    }
+  }
+  assert(calls >= 50 && targets.size >= 25, 'unexpectedly small Edge call inventory');
+  console.log(`PASS ${calls} Edge call sites, ${targets.size} distinct database RPC signatures and effective grants`);
+  checks++;
+  // Rehearse read-only operational proofs on synthetic metadata, not live project data.
+  await client.query('begin');
+  await client.query(`
+    create schema supabase_migrations;
+    create table supabase_migrations.schema_migrations(version text primary key);
+    insert into supabase_migrations.schema_migrations values ('20261211020000');
+    create view vault.secrets as select name from vault.decrypted_secrets;
+  `);
+  const ops = 'docs/operations/release-control/tools/';
+  const proofSQL = await readFile(ops+'VERIFY_CUTOVER.sql','utf8');
+  const proof = (await client.query(proofSQL)).rows[0];
+  assert.equal(proof.ready_for_isolated_probe,true,JSON.stringify(proof));
+  assert.equal(Number(proof.checked_functions),59);
+  const fp = await readFile(ops+'PROD_FINGERPRINT.sql','utf8');
+  const beforeSecurity = (await client.query(fp)).rows[0].fp.security;
+  assert(beforeSecurity.count>0 && /^[0-9a-f]{32}$/.test(beforeSecurity.digest));
+  await client.query('grant execute on function public.consume_reconcile_dispatch_v1(uuid,text,text) to anon');
+  assert.equal((await client.query(proofSQL)).rows[0].ready_for_isolated_probe,false);
+  checks++;
+  console.log('PASS candidate cutover proof detects incorrect RPC access');
+  assert.notEqual((await client.query(fp)).rows[0].fp.security.digest, beforeSecurity.digest);
+  await client.query('rollback');
+  console.log('PASS transfer security fingerprint detects altered function ACL');
+  checks++;
   const audit = await client.query(`select c.relname, c.relrowsecurity,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='anon') anon,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='authenticated') authenticated,

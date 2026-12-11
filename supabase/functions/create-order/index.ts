@@ -49,7 +49,7 @@ async function existingOrderRow(idempotencyKey: string): Promise<ExistingOrder |
   return rows[0] || null;
 }
 
-async function recoverExistingOrder(idempotencyKey: string, user: SessionUser): Promise<Record<string, unknown> | null> {
+async function recoverExistingOrder(idempotencyKey: string, user: SessionUser, keyEnvironment: ReturnType<typeof paymentKeyEnvironment>): Promise<Record<string, unknown> | null> {
   const existing = await existingOrderRow(idempotencyKey);
   if (!existing) return null;
 
@@ -84,7 +84,10 @@ async function recoverExistingOrder(idempotencyKey: string, user: SessionUser): 
   if (!order) return null;
 
   const status = cleanString(order.status, 40).toLowerCase();
-  const paymentEnvironment = await stampPaymentEnvironment(orderNo);
+  const paymentEnvironment = await serviceDatabase.rpc<string>("assert_order_payment_environment_v1", {
+    p_order_no: orderNo,
+    p_key_environment: keyEnvironment,
+  });
   return {
     ...order,
     paymentEnvironment,
@@ -94,15 +97,6 @@ async function recoverExistingOrder(idempotencyKey: string, user: SessionUser): 
     guestLookupToken,
     skipPayment: status !== "payment_ready",
   };
-}
-
-// Stamps a fresh order with the configured server key environment. The RPC refuses to classify
-// an older UNKNOWN order or to flip TEST/LIVE, so a retry can never relabel legacy orders.
-function stampPaymentEnvironment(orderNo: unknown): Promise<string> {
-  return serviceDatabase.rpc<string>("stamp_order_payment_environment_v1", {
-    p_order_no: cleanString(orderNo, 64),
-    p_key_environment: paymentKeyEnvironment(),
-  });
 }
 
 Deno.serve(async (req: Request) => {
@@ -130,7 +124,8 @@ Deno.serve(async (req: Request) => {
     // The stable idempotency key is recovery authority. Resolve an earlier
     // committed attempt before reading mutable cart/address fields, because live
     // stock may already have changed after a timed-out first response.
-    const recoveredBeforeCreate = await recoverExistingOrder(idempotencyKey, user);
+    const keyEnvironment = paymentKeyEnvironment();
+    const recoveredBeforeCreate = await recoverExistingOrder(idempotencyKey, user, keyEnvironment);
     if (recoveredBeforeCreate) return jsonResponse(req, recoveredBeforeCreate, 200);
 
     const items = normalizeItems(body.items).map(({ variantId, quantity }) => ({ variantId, quantity }));
@@ -145,8 +140,6 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
     }
     if (providerName === "mock") assertMockPaymentProviderAllowed();
-    // Fail before reserving stock when the server key environment cannot be determined.
-    paymentKeyEnvironment();
 
     const fingerprint = await sha256Hex(stableStringify({ items, address, paymentMethod, providerName, profileId: user?.id || null }));
     let guestLookupToken: string | null = null;
@@ -162,7 +155,7 @@ Deno.serve(async (req: Request) => {
     await serviceDatabase.rpc("expire_order_reservations_v1", { p_limit: 25 }).catch(() => undefined);
     let order: Record<string, unknown>;
     try {
-      order = await serviceDatabase.rpc<Record<string, unknown>>("create_order_v1", {
+      order = await serviceDatabase.rpc<Record<string, unknown>>("create_order_env_v1", {
         p_profile_id: user?.id || null,
         p_idempotency_key: idempotencyKey,
         p_request_fingerprint: fingerprint,
@@ -171,15 +164,19 @@ Deno.serve(async (req: Request) => {
         p_payment_method: paymentMethod,
         p_payment_provider: providerName,
         p_guest_token_hash: guestTokenHash,
+        p_key_environment: keyEnvironment,
       });
     } catch (error) {
       if (error instanceof HttpError && error.status === 409) {
-        const racedRecovery = await recoverExistingOrder(idempotencyKey, user);
+        const racedRecovery = await recoverExistingOrder(idempotencyKey, user, keyEnvironment);
         if (racedRecovery) return jsonResponse(req, racedRecovery, 200);
       }
       throw error;
     }
-    const paymentEnvironment = await stampPaymentEnvironment(order.orderNo);
+    if (order.paymentEnvironment !== keyEnvironment) {
+      throw new HttpError(503, "ORDER_ENVIRONMENT_INTEGRITY_FAILED", "주문 결제 환경을 확인할 수 없습니다.");
+    }
+    const paymentEnvironment = keyEnvironment;
 
     const successUrl = Deno.env.get("TOSS_SUCCESS_URL") || "";
     const failUrl = Deno.env.get("TOSS_FAIL_URL") || "";

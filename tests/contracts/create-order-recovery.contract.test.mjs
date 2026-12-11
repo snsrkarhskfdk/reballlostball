@@ -8,7 +8,7 @@ test("create-order requires a client-stable idempotency key and recovers before 
   assert.match(source, /const idempotencyKey = cleanString\(req\.headers\.get\("idempotency-key"\) \|\| body\.idempotencyKey, 128\)/);
   assert.doesNotMatch(source, /suppliedIdempotencyKey \|\| crypto\.randomUUID/);
   assert.match(source, /IDEMPOTENCY_KEY_REQUIRED/);
-  const recoveryAt = source.indexOf("recoverExistingOrder(idempotencyKey, user)");
+  const recoveryAt = source.indexOf("recoverExistingOrder(idempotencyKey, user, keyEnvironment)");
   const itemsAt = source.indexOf("normalizeItems(body.items)");
   assert.ok(recoveryAt >= 0 && itemsAt > recoveryAt, "existing idempotent order must recover before mutable cart parsing");
   assert.match(source, /IDEMPOTENCY_ACTOR_MISMATCH/);

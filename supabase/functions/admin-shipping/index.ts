@@ -1,3 +1,4 @@
+import { assertPaymentProject } from "../_shared/payments.ts";
 import { HttpError, cleanString, isExplicitNonProductionRuntime, isUuid } from "../_shared/core.ts";
 import {
   assertAllowedOrigin,
@@ -61,6 +62,7 @@ Deno.serve(async (req: Request) => {
     }
 
     // TEST and UNKNOWN orders never ship in production; the wrapper rolls the update back.
+    assertPaymentProject();
     const result = await rpc("admin_update_shipping_env_v1", {
       p_actor_user_id: user.id,
       p_order_id: orderId,

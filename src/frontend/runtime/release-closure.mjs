@@ -1,3 +1,4 @@
+import { onOrderPublished } from "../commerce/order-client.mjs";
 import { defaultCoupons, noticeItems } from "../catalog/content.mjs";
 import { checkLoginIdAvailability } from "../auth/login-id-client.mjs";
 import { resetCaptchaControl } from "../auth/captcha-client.mjs";
@@ -91,6 +92,7 @@ function loadPendingOrderAttempt() {
       idempotencyKey,
       actorMarker: safeActorMarker(value?.actorMarker, value?.authenticated === true),
       serverAccepted: value?.serverAccepted === true,
+      orderNo: String(value?.orderNo || "").toUpperCase(),
       createdAt: Number(value?.createdAt) || Date.now(),
     };
   } catch {
@@ -106,6 +108,7 @@ function savePendingOrderAttempt(attempt) {
       idempotencyKey,
       actorMarker: safeActorMarker(attempt?.actorMarker),
       serverAccepted: attempt?.serverAccepted === true,
+      orderNo: attempt?.orderNo || "",
       createdAt: Number(attempt?.createdAt) || Date.now(),
     }));
     return true;
@@ -118,10 +121,10 @@ function clearPendingOrderAttempt() {
   try { sessionStorage.removeItem(PENDING_ORDER_ATTEMPT_SESSION_KEY); } catch {}
 }
 
-function markPendingOrderAccepted() {
+function markPendingOrderAccepted(key, orderNo) {
   const pending = loadPendingOrderAttempt();
-  if (!pending) return;
-  savePendingOrderAttempt({ ...pending, serverAccepted: true });
+  if (!pending || key !== pending.idempotencyKey || !/^[A-Z0-9_-]{6,64}$/.test(orderNo)) return;
+  savePendingOrderAttempt({ ...pending, serverAccepted: true, orderNo });
 }
 
 function startNewActorAttempt(actorMarker, init, headers) {
@@ -197,13 +200,9 @@ function installEdgeRequestTimeout() {
     try {
       const response = await nativeFetch(input, controller ? { ...stabilizedInit, signal: controller.signal } : stabilizedInit);
       if (isCreateOrder && response.ok) {
-        // Keep the same key across every pre-success validation or stock retry,
-        // even when the request body changes. app.js retains its first generated
-        // key in memory, and clearing this capability on a 4xx would let a later
-        // retry accidentally fall back to an abandoned actor's cached key. The
-        // server itself decides whether this key already names an order before
-        // it reads mutable cart data, so retaining it is the safest authority.
-        markPendingOrderAccepted();
+        // HTTP headers alone cannot prove that the correct order was opened.
+        const key = new Headers(stabilizedInit.headers).get("Idempotency-Key");
+        onOrderPublished(response, (orderNo) => markPendingOrderAccepted(key, orderNo));
       }
       return response;
     } finally {
@@ -221,7 +220,8 @@ function normalizedHashRoute(hash = location.hash) {
 function finalizeAcceptedOrderAttemptOnRoute() {
   const pending = loadPendingOrderAttempt();
   if (!pending?.serverAccepted) return;
-  if (/^\/order\/[A-Z0-9_-]{6,64}$/i.test(normalizedHashRoute())) clearPendingOrderAttempt();
+  const opened = normalizedHashRoute().match(/^\/order\/([A-Z0-9_-]{6,64})$/i);
+  if (opened && opened[1].toUpperCase() === pending.orderNo) clearPendingOrderAttempt();
 }
 
 function redirectLegacyAdmin() {

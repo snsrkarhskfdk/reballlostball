@@ -4,43 +4,62 @@ function endpoint(baseUrl, name) {
   return `${String(baseUrl).replace(/\/$/, "")}/functions/v1/${name}`;
 }
 
-async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = ORDER_REQUEST_TIMEOUT_MS) {
-  if (init?.signal) return fetchImpl(url, init);
+// Keep the effective request key out of the server payload and out of DOM events.
+// Only a validated order committed by the active checkout may acknowledge a response.
+const publication = new WeakMap();
+export function onOrderPublished(response, acknowledge) {
+  publication.set(response, acknowledge);
+}
+
+export function publishOrderResponse(result, orderNo) {
+  const acknowledge = publication.get(result);
+  if (!acknowledge) return;
+  publication.delete(result);
+  acknowledge(orderNo);
+}
+
+async function requestJson(fetchImpl, url, { anonKey, accessToken, body, headers = {}, timeoutMs }) {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(
     () => controller.abort(new DOMException("요청 시간이 초과되었습니다.", "TimeoutError")),
     Math.max(1, Number(timeoutMs) || ORDER_REQUEST_TIMEOUT_MS)
   );
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: anonKey,
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        ...headers,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") throw error;
+      if (response.ok) throw new Error("주문 응답을 확인하지 못했습니다. 같은 주문으로 다시 시도해 주세요.");
+    }
+    if (!response.ok) {
+      const error = new Error(payload?.message || "요청을 처리하지 못했습니다.");
+      error.status = response.status;
+      throw error;
+    }
+    if (payload && typeof payload === "object" && publication.has(response)) {
+      publication.set(payload, publication.get(response));
+    }
+    return payload;
   } catch (error) {
-    if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+    if (controller.signal.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") {
       throw new Error("주문 서버 연결 시간이 초과되었습니다. 장바구니는 유지됩니다. 다시 시도해 주세요.");
     }
     throw error;
   } finally {
     globalThis.clearTimeout(timer);
   }
-}
-
-async function requestJson(fetchImpl, url, { anonKey, accessToken, body, headers = {}, timeoutMs }) {
-  const response = await fetchWithTimeout(fetchImpl, url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: anonKey,
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      ...headers,
-    },
-    body: JSON.stringify(body),
-  }, timeoutMs);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(payload?.message || "요청을 처리하지 못했습니다.");
-    error.status = response.status;
-    throw error;
-  }
-  return payload;
 }
 
 export function createIdempotencyKey(cryptoRef = globalThis.crypto) {

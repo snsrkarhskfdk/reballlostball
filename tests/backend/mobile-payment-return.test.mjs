@@ -54,7 +54,7 @@ test("payment-confirm reissues a canonical guest lookup token only after a settl
   }
   assert.ok(confirmSource.includes("SETTLED_ORDER_STATUSES.has(status)"), "Token rotation must be gated on the settled-status set.");
   assert.match(confirmSource, /guestLookupToken: refreshedLookupToken/);
-  assert.match(confirmSource, /claim_payment_confirmation_v1/);
+  assert.match(confirmSource, /claim_payment_confirmation_env_v1/);
   // The unauthenticated branch must still reject, but it now separates a caller we
   // could not authenticate at all — a recoverable 401, so the browser keeps the
   // confirmation tuple and can offer re-authentication — from an identified caller

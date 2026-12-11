@@ -5,9 +5,17 @@ import { injectAdminConsoleAssets } from "../../scripts/admin-console-assets.mjs
 const htmlPath = new URL("../../store-manager.html", import.meta.url);
 
 const fakeSupabaseModule = `
-const role = new URL(location.href).searchParams.get("role") === "store" ? "store_manager" : "owner_admin";
+const role = sessionStorage.getItem("synthetic-role") || (new URL(location.href).searchParams.get("role") === "store" ? "store_manager" : "owner_admin");
 const user = { id: role === "store_manager" ? "22222222-2222-4222-8222-222222222222" : "11111111-1111-4111-8111-111111111111", email: role === "store_manager" ? "store@example.com" : "owner@example.com" };
-const session = { user, access_token: "test-access-token" };
+const session = role === "signed-out" ? null : {
+  user: role === "payments_manager" ? { id:"33333333-3333-4333-8333-333333333333", email:"payments@example.test" } : user,
+  access_token: "test-access-token"
+};
+const listeners = new Set();
+globalThis.syntheticOperatorSwitch = () => {
+  sessionStorage.setItem("synthetic-role", "payments_manager");
+  for (const notify of listeners) notify("SIGNED_IN", { user:{id:"33333333-3333-4333-8333-333333333333"} });
+};
 const productRows = [{
   id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", slug:"test-ball", name:"테스트 로스트볼", subtitle:"운영 테스트", summary:"테스트", base_price_krw:15000, detail_image_url:"", active:true, updated_at:new Date().toISOString(), brands:{name:"테스트",slug:"test"},
   product_variants:[{id:"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",sku:"TEST-A-10",option_model:"MODEL",option_color:"화이트",option_design:"",grade:"A",pack_size:10,price_krw:15000,compare_at_krw:null,stock_qty:3,thumbnail_url:"",active:true}]
@@ -23,14 +31,18 @@ function query(table){
 }
 export function createClient(){
   return {
-    auth:{getSession:async()=>({data:{session}}),onAuthStateChange:()=>({data:{subscription:{unsubscribe(){}}}}),signInWithPassword:async()=>({data:{session},error:null}),signOut:async()=>({error:null})},
+    auth:{getSession:async()=>({data:{session}}),onAuthStateChange:fn=>{listeners.add(fn);return {data:{subscription:{unsubscribe(){listeners.delete(fn)}}}}},signInWithPassword:async()=>({data:{session},error:null}),signOut:async()=>{
+      if (globalThis.syntheticSignOutFailure) return {error:new Error("synthetic")};
+      sessionStorage.setItem("synthetic-role","signed-out");
+      return {error:null};
+    }},
     from:query,
     storage:{from:()=>({upload:async()=>({error:null}),getPublicUrl:()=>({data:{publicUrl:"https://fake.supabase.test/media/test.webp"}})})}
   };
 }
 `;
 
-const order = {id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",order_no:"RB-TEST",status:"paid",payment_status:"done",payment_method:"card",total_krw:26000,refund_amount:0,created_at:new Date().toISOString(),address_snapshot:{receiverName:"테스터",receiverPhone:"01012345678",roadAddress:"부천시 소사구 경인로10번길 34"},order_items:[{product_name:"테스트 로스트볼",variant_name:"A 10구",qty:1,line_total_krw:22500}],payment:{method:"card",status:"done",approved_amount:26000,canceled_amount:0},notes:[],canCancel:true};
+const order = {id:"cccccccc-cccc-4ccc-8ccc-cccccccccccc",order_no:"RB-TEST",payment_environment:"TEST",status:"paid",payment_status:"done",payment_method:"card",total_krw:26000,refund_amount:0,created_at:new Date().toISOString(),address_snapshot:{receiverName:"테스터",receiverPhone:"01012345678",roadAddress:"부천시 소사구 경인로10번길 34"},order_items:[{product_name:"테스트 로스트볼",variant_name:"A 10구",qty:1,line_total_krw:22500}],payment:{method:"card",status:"done",approved_amount:26000,canceled_amount:0},notes:[],canCancel:true};
 
 async function installMocks(page, role = "owner") {
   const requestedPages = [];
@@ -176,4 +188,66 @@ test("store manager cannot edit restricted product wording", async ({ page }) =>
   await page.locator('[data-tab="products"]').click();
   await expect(page.locator('[data-product-list]')).toContainText("테스트 로스트볼");
   await expect(page.locator('[name="productName"], [name="productSubtitle"], [name="productSummary"]')).toHaveCount(0);
+});
+
+test("cross-tab operator changes discard old customer details and delayed responses", async ({ page }) => {
+  await installMocks(page);
+  await page.locator('[data-tab="orders"]').click();
+  await expect(page.locator("[data-all-order-list]")).toContainText(order.address_snapshot.receiverPhone);
+  await page.locator('[data-tab="inquiries"]').click();
+  await expect(page.locator("[data-extra-inquiries]")).toContainText("언제 오나요?");
+  let held;
+  await page.route("**/functions/v1/admin-orders-page?*", route => { held = route; });
+  await page.locator('[data-tab="orders"]').click();
+  await expect.poll(() => Boolean(held)).toBe(true);
+  await page.evaluate(() => globalThis.syntheticOperatorSwitch());
+  await expect(page.locator("[data-user-label]")).toHaveText("payments@example.test");
+  await held.fulfill({ json: { scope: "orders", orders: [order] } }).catch(() => {});
+  await expect(page.locator('[data-panel="dashboard"]')).toBeVisible();
+  // Inspect hidden panels too, beyond the late payment-only redaction script.
+  await expect(page.locator("[data-all-order-list] [data-order-id]")).toHaveCount(0);
+  await expect(page.locator("[data-extra-inquiries]")).toBeEmpty();
+  expect(await page.locator("body").textContent()).not.toContain(order.address_snapshot.receiverPhone);
+});
+
+test("logout purges private state before a failed sign-out and allows retry", async ({ page }) => {
+  await installMocks(page);
+  await page.locator('[data-tab="orders"]').click();
+  await expect(page.locator("[data-all-order-list]")).toContainText(order.address_snapshot.receiverPhone);
+  await page.evaluate(() => { globalThis.syntheticSignOutFailure = true; });
+  await page.locator(".sm-header [data-logout]").click();
+  const retry = page.getByRole("button", { name: "로그아웃 다시 시도" });
+  await expect(retry).toBeVisible();
+  expect(await page.locator("body").textContent()).not.toContain(order.address_snapshot.receiverPhone);
+  await page.evaluate(() => { globalThis.syntheticSignOutFailure = false; });
+  await retry.click();
+  await expect(page.locator("[data-login-panel]")).toBeVisible();
+  await expect(page.locator("[data-app-panel]")).toBeHidden();
+  await expect(page.locator("[data-all-order-list] [data-order-id]")).toHaveCount(0);
+});
+
+test("failed shipping refresh does not inherit unfiltered orders or dispatch actions", async ({ page }) => {
+  await installMocks(page);
+  await page.locator('[data-tab="orders"]').click();
+  await expect(page.locator("[data-all-order-list]")).toContainText("RB-TEST");
+  await page.route("**/functions/v1/admin-orders-page?*", route =>
+    route.fulfill({ status: 503, headers: { "access-control-allow-origin": "*" }, json: { message: "synthetic unavailable" } }));
+  await page.locator('[data-tab="shipping"]').click();
+  await expect(page.locator("[data-toast]")).toContainText("synthetic unavailable");
+  await expect(page.locator("[data-shipping-status]")).toHaveCount(0);
+  await expect(page.locator("[data-shipping-list]")).not.toContainText("RB-TEST");
+});
+
+test("a suspended admin document does not expose cached orders on history restore", async ({ page }) => {
+  await installMocks(page);
+  await page.locator('[data-tab="orders"]').click();
+  await expect(page.locator("[data-all-order-list]")).toContainText(order.address_snapshot.receiverPhone);
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    sessionStorage.setItem("synthetic-role", "signed-out");
+  });
+  expect(await page.locator("body").textContent()).not.toContain(order.address_snapshot.receiverPhone);
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await expect(page.locator("[data-login-panel]")).toBeVisible();
+  await expect(page.locator("[data-all-order-list] [data-order-id]")).toHaveCount(0);
 });

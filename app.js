@@ -26,6 +26,7 @@ import {
 import {
   createIdempotencyKey,
   createOrderRequest,
+  publishOrderResponse,
   lookupGuestOrderRequest,
   normalizeServerOrder,
   orderLinePayload,
@@ -36,7 +37,7 @@ import {
   hasAdminRole,
   requireAdminTab,
 } from "./src/frontend/auth/admin-permissions.mjs";
-import { captchaTokenFromForm, mountCaptchaWidgets } from "./src/frontend/auth/captcha-client.mjs";
+import { captchaTokenFromForm, mountCaptchaWidgets, resetCaptchaControl } from "./src/frontend/auth/captcha-client.mjs";
 import { confirmTossPayment, pendingTossConfirmation, prepareTossPayment, rememberTerminalPaymentFailure, requestTossPayment, terminalConfirmationFailure, terminalPaymentFailureRecorded } from "./src/frontend/payments/toss-client.mjs";
 import { normalizeCatalogSlug, sanitizeAssetReference } from "./src/frontend/core/url-safety.mjs";
 import { parseRoute, paymentReturnKind, paymentReturnParams, replacePaymentReturnUrl } from "./src/frontend/core/router.mjs";
@@ -587,6 +588,7 @@ async function signUpWithLoginId(payload) {
       apikey: SUPABASE_KEY,
     },
     body: JSON.stringify(payload),
+    ...(payload.mode === "resend" ? { signal: AbortSignal.timeout(15_000) } : {}),
   });
 
   const result = await response.json().catch(() => ({}));
@@ -908,6 +910,30 @@ async function initializeAuth() {
 async function handleAuthFormSubmit(form) {
   const mode = form.dataset.authMode;
   const formData = new FormData(form);
+  if (mode === "signup-resend") {
+    if (state.authBusy) return;
+    const email = stringOrEmpty(formData.get("email")).trim().toLowerCase();
+    if (!isEmailLike(email)) {
+      showToast("가입 이메일을 입력하세요.");
+      return;
+    }
+    const resultNode = form.querySelector("[data-signup-resend-result]");
+    setFormBusy(form, true);
+    try {
+      const captchaToken = captchaTokenFromForm(form);
+      const result = await signUpWithLoginId({ mode: "resend", email, captchaToken });
+      if (resultNode) resultNode.textContent = result.message || "요청이 접수되었습니다. 메일이 보이지 않으면 잠시 후 다시 시도해 주세요.";
+    } catch (error) {
+      if (resultNode) resultNode.textContent = normalizeAuthError(error);
+    } finally {
+      try {
+        if (form.isConnected) await resetCaptchaControl(form.querySelector("[data-captcha-control]"));
+      } finally {
+        setFormBusy(form, false);
+      }
+    }
+    return;
+  }
   const identifier = stringOrEmpty(formData.get("identifier") ?? formData.get("loginId") ?? formData.get("email")).trim();
   const password = stringOrEmpty(formData.get("password"));
 
@@ -3523,6 +3549,7 @@ async function createOrder(formData) {
     state.cart = [];
     saveCartState();
     state.paymentRequestState = "payment_ready";
+    publishOrderResponse(result, order.id);
     routeTo(`/order/${order.id}`);
     await maybeRequestTossPayment(order, result);
   } catch (error) {
@@ -3919,6 +3946,31 @@ function renderAuthPage(mode = "login", redirect = "/mypage") {
     return;
   }
 
+  if (mode === "signup-resend") {
+    layout(`
+      <section class="signup-complete-page">
+        <article class="signup-complete-card panel-card">
+          <h1>인증 메일 재요청</h1>
+          <p>가입 이메일을 입력해 주세요. 계정 존재 여부와 발송 성공 여부는 이 화면에 표시하지 않습니다.</p>
+          <form class="login-form" data-auth-form data-auth-mode="signup-resend">
+            <label class="login-field">
+              <span>가입 이메일</span>
+              <input name="email" type="email" autocomplete="email" value="${escapeHtml(getPendingSignupEmail() || "")}" required />
+            </label>
+            ${renderCaptchaControl()}
+            <button class="primary-btn" type="submit">인증 메일 재요청</button>
+            <p role="status" aria-live="polite" data-signup-resend-result></p>
+          </form>
+          <div class="signup-form-actions signup-complete-actions">
+            <button class="secondary-btn" type="button" data-route="/customer-center">고객센터</button>
+            <button class="primary-btn" type="button" data-route="/login">로그인</button>
+          </div>
+        </article>
+      </section>
+    `);
+    return;
+  }
+
   if (mode === "signup-complete") {
     const pendingEmail = getPendingSignupEmail();
     const pendingLoginId = getPendingSignupLoginId();
@@ -3937,7 +3989,8 @@ function renderAuthPage(mode = "login", redirect = "/mypage") {
           </p>
           <div class="signup-complete-notice">
             <b>인증 메일이 보이지 않으면</b>
-            <span>스팸함을 확인하고, 메일이 계속 보이지 않거나 이메일을 잘못 입력한 경우 고객센터에 문의해 주세요.</span>
+            <span>스팸함을 확인하고, 메일이 계속 보이지 않으면 잠시 후 인증 메일 재요청을 이용해 주세요. 이메일을 잘못 입력한 경우 고객센터에 문의해 주세요.</span>
+            <button class="secondary-btn" type="button" data-route="/signup/resend">인증 메일 재요청</button>
           </div>
           <div class="signup-form-actions signup-complete-actions">
             <button class="secondary-btn" type="button" data-route="/customer-center">고객센터</button>
@@ -4143,6 +4196,7 @@ function renderLoginHelperLinks() {
   return `
     <div class="login-helper-links">
       <span>
+        <button type="button" data-route="/signup/resend">인증 메일 재요청</button>
         <button type="button" data-route="/login/find-id">이메일 로그인 안내</button>
         <button type="button" data-route="/login/find-password">비밀번호 찾기</button>
       </span>
@@ -8335,7 +8389,7 @@ function renderRoute() {
     };
     return renderAuthPage(modeBySegment[a] || "login");
   }
-  if (base === "signup") return renderAuthPage(a === "form" ? "signup-form" : a === "complete" ? "signup-complete" : "signup");
+  if (base === "signup") return renderAuthPage(a === "form" ? "signup-form" : a === "complete" ? "signup-complete" : a === "resend" ? "signup-resend" : "signup");
   if (base === "category") return renderCategory(a);
   if (base === "cart") return renderCart();
   if (base === "checkout") return renderCheckout();

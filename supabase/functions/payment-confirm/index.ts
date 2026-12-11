@@ -140,11 +140,13 @@ Deno.serve(async (req: Request) => {
     attemptKey = `confirm_${await sha256Hex(`${orderNo}:${paymentKeyHash}`)}`;
     const requestHash = await sha256Hex(stableStringify({ orderNo, paymentKeyHash, amount }));
     // Never confirm an UNKNOWN or other-environment order with this server key.
+    const keyEnvironment = paymentKeyEnvironment();
     await rpc("assert_order_payment_environment_v1", {
       p_order_no: orderNo,
-      p_key_environment: paymentKeyEnvironment(),
+      p_key_environment: keyEnvironment,
     });
-    const claim = await rpc<Record<string, unknown>>("claim_payment_confirmation_v1", {
+    const claim = await rpc<Record<string, unknown>>("claim_payment_confirmation_env_v1", {
+      p_key_environment: keyEnvironment,
       p_order_no: orderNo,
       p_actor_user_id: user?.id || null,
       p_guest_token_hash: guestTokenHash,
@@ -204,7 +206,8 @@ Deno.serve(async (req: Request) => {
           }
         }
         if (!payment) {
-          await rpc("fail_payment_confirmation_v1", {
+          await rpc("fail_payment_confirmation_env_v1", {
+            p_key_environment: keyEnvironment,
             p_order_no: orderNo,
             p_idempotency_key: attemptKey,
             p_error_code: error.code,
@@ -223,7 +226,8 @@ Deno.serve(async (req: Request) => {
 
     const normalized = normalizedProviderResult(payment!);
     if (normalized.paymentKey !== paymentKey || normalized.orderId !== orderNo || normalized.amount !== amount) {
-      await rpc("fail_payment_confirmation_v1", {
+      await rpc("fail_payment_confirmation_env_v1", {
+        p_key_environment: keyEnvironment,
         p_order_no: orderNo,
         p_idempotency_key: attemptKey,
         p_error_code: "PROVIDER_RESPONSE_MISMATCH",
@@ -236,7 +240,8 @@ Deno.serve(async (req: Request) => {
     const disposition = paymentConfirmationDisposition(normalized.status);
     if (disposition !== "success") {
       const definitive = disposition === "terminal_failure";
-      await rpc("fail_payment_confirmation_v1", {
+      await rpc("fail_payment_confirmation_env_v1", {
+        p_key_environment: keyEnvironment,
         p_order_no: orderNo,
         p_idempotency_key: attemptKey,
         p_error_code: normalized.status,
@@ -253,7 +258,8 @@ Deno.serve(async (req: Request) => {
 
     const secretHash = normalized.secret ? await sha256Hex(normalized.secret) : null;
     const method = normalizePaymentMethod(claim.paymentMethod);
-    const order = await rpc<Record<string, unknown>>("finalize_payment_confirmation_v1", {
+    const order = await rpc<Record<string, unknown>>("finalize_payment_confirmation_env_v1", {
+      p_key_environment: keyEnvironment,
       p_order_no: orderNo,
       p_idempotency_key: attemptKey,
       p_payment_key: paymentKey,

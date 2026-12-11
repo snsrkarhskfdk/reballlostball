@@ -229,3 +229,49 @@ test("storefront displays saved multiline wording as text and respects cleared d
   await expect(page.locator("main h1")).toHaveText("수정한 상품명");
   await expect(page.locator(".product-description")).toBeEmpty();
 });
+
+test("signup resend recovers from Edge quota 429 with fresh CAPTCHA and customer support", async ({ page }) => {
+  // A local rate limit returns 429. Upstream mail 429 stays a neutral 202 at the Edge.
+  const attempts = [];
+  const email = "recovery@example.invalid";
+  const html = (await readFile(new URL("../../index.html", import.meta.url), "utf8"))
+    .replace('name="reball-supabase-url" content=""', 'name="reball-supabase-url" content="https://mock.invalid"')
+    .replace('name="reball-supabase-publishable-key" content=""', 'name="reball-supabase-publishable-key" content="synthetic"')
+    .replace('name="reball-captcha-provider" content=""', 'name="reball-captcha-provider" content="turnstile"')
+    .replace('name="reball-captcha-site-key" content=""', 'name="reball-captcha-site-key" content="synthetic"');
+  await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
+  await page.route("**/index.html*", route => route.fulfill({ contentType: "text/html", body: html }));
+  await page.addInitScript(value => {
+    sessionStorage.setItem("reball.pendingSignupEmail", value);
+    window.turnstile = { render(_el, opts) { window.solveCaptcha = opts.callback; return "mock"; }, reset() {} };
+  }, email);
+  await page.route("https://mock.invalid/functions/v1/signup-with-login-id", route => {
+    attempts.push(route.request().postDataJSON());
+    const headers = { "access-control-allow-origin": "*" };
+    return attempts.length === 1
+      ? route.fulfill({ status: 429, headers, json: { code: "RATE_LIMITED", message: "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요." } })
+      : route.fulfill({ status: 202, headers, json: { accepted: true, message: "요청이 접수되었습니다. 스팸함을 확인해 주세요." } });
+  });
+  await page.goto("/index.html#/signup/complete");
+  await page.getByRole("button", { name: "인증 메일 재요청" }).click();
+  const form = page.locator('[data-auth-mode="signup-resend"]');
+  const result = form.getByRole("status");
+  const submit = form.getByRole("button", { name: "인증 메일 재요청" });
+  await expect(form.locator('[name="email"]')).toHaveValue(email);
+  await expect(form.locator("[data-captcha-widget]")).toHaveAttribute("data-captcha-mounted", "true");
+  await page.evaluate(() => window.solveCaptcha("first"));
+  await submit.click();
+  await expect(result).toContainText("잠시 후 다시 시도");
+  await expect(form.locator("[data-captcha-token]")).toHaveValue("");
+  await submit.click();
+  await expect(result).toContainText("자동입력 방지 확인");
+  expect(attempts).toHaveLength(1);
+  await page.evaluate(() => window.solveCaptcha("second"));
+  await submit.click();
+  await expect(result).toContainText("요청이 접수되었습니다");
+  await expect(result).not.toContainText("메일을 보냈습니다");
+  expect(attempts).toEqual(["first", "second"].map(captchaToken => ({ mode: "resend", email, captchaToken })));
+  await page.locator(".signup-complete-card").getByRole("button", { name: "고객센터" }).click();
+  await expect(page).toHaveURL(/#\/customer-center$/);
+  await expect(page.locator('footer a[href^="tel:"]').first()).toBeVisible();
+});

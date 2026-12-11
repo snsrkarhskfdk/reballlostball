@@ -12,7 +12,7 @@ const PAGER_CONFIG = {
   returns: { panel: '[data-panel="returns"]', list: "[data-extra-returns]", reload: '[data-extra-reload="returns"]', pager: "data-returns-pager", prev: "data-returns-page-prev", next: "data-returns-page-next", label: "data-returns-page-label" },
 };
 
-let filterTimer = 0;
+const filterTimers = new Map();
 let ordersRequestToken = 0;
 let latestOrdersRequest = null;
 
@@ -47,7 +47,7 @@ function paginatedOrdersUrl(url, scope) {
   parsed.pathname = parsed.pathname.replace(/\/admin-console$/, "/admin-orders-page");
   parsed.search = "";
   parsed.searchParams.set("scope", scope);
-  parsed.searchParams.set("page", String(state.page));
+  parsed.searchParams.set("page", String(state.requestedPage ?? state.page));
   parsed.searchParams.set("pageSize", String(state.pageSize));
   if (scope === "orders") {
     const status = normalizedFilterValue("[data-order-status-filter]", 40);
@@ -81,35 +81,56 @@ async function applyPaginationPayload(scope, response, requestSeq, requestToken)
     && latestOrdersRequest?.token === requestToken && activeOrdersScope() === scope;
   if (!isCurrent()) return;
   if (response.ok) {
-    const payload = await response.clone().json().catch(() => ({}));
+    const payload = await response.clone().json();
+    if (!Array.isArray(payload?.orders)) throw new Error("주문 목록 응답을 확인할 수 없습니다.");
     if (!isCurrent()) return;
     state.page = Math.max(1, Number(payload?.page) || state.page);
     state.pageSize = Math.max(20, Number(payload?.pageSize) || state.pageSize);
     state.hasMore = payload?.hasMore === true;
     state.searchTruncated = payload?.searchTruncated === true;
   }
+  state.requestedPage = null;
   state.pending = false;
   dispatchPagination(scope);
 }
 
-function timedRead(nativeFetch, url, init) {
-  if (init?.signal) return nativeFetch(url, init);
+async function timedRead(nativeFetch, url, init) {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(new DOMException("관리자 요청 시간이 초과되었습니다.", "TimeoutError")), ADMIN_TIMEOUT_MS);
-  return nativeFetch(url, { ...init, signal: controller.signal }).finally(() => globalThis.clearTimeout(timer));
+  const abort = () => controller.abort(init.signal.reason);
+  if (init?.signal?.aborted) abort();
+  else init?.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const response = await nativeFetch(url, { ...init, signal: controller.signal });
+    // Keep the deadline through the stream. Callers share the buffered response.
+    await response.clone().arrayBuffer();
+    return response;
+  } finally {
+    globalThis.clearTimeout(timer);
+    init?.signal?.removeEventListener("abort", abort);
+  }
 }
 
 function registerScopedRequest(nativeFetch, originalUrl, init, scope) {
   const state = scopes[scope];
-  const requestSeq = ++state.requestSeq;
+  const requestSeq = state ? ++state.requestSeq : 0;
   const token = ++ordersRequestToken;
-  state.pending = true;
-  state.searchTruncated = false;
-  dispatchPagination(scope);
-  const targetUrl = paginatedOrdersUrl(originalUrl, scope);
+  if (state) {
+    state.pending = true;
+    dispatchPagination(scope);
+  }
+  const targetUrl = state ? paginatedOrdersUrl(originalUrl, scope) : originalUrl;
   const promise = timedRead(nativeFetch, targetUrl, init);
   latestOrdersRequest = { token, scope, requestSeq, promise, originalUrl, init };
   return latestOrdersRequest;
+}
+
+function assertCurrentFilter(current) {
+  if (current.scope && scopes[current.scope].requestSeq !== current.requestSeq) {
+    const error = new Error("주문 검색 조건이 변경되었습니다.");
+    error.code = "FILTER_SUPERSEDED";
+    throw error;
+  }
 }
 
 function installAdminFetchBoundary() {
@@ -120,8 +141,9 @@ function installAdminFetchBoundary() {
   globalThis.fetch = async (input, init = {}) => {
     const originalUrl = typeof input === "string" || input instanceof URL ? String(input) : String(input?.url || "");
     const method = requestMethod(input, init);
-    const scope = method === "GET" && isOrdersViewUrl(originalUrl) ? activeOrdersScope() : "";
-    if (!scope) {
+    const orderRead = method === "GET" && isOrdersViewUrl(originalUrl);
+    const scope = orderRead ? activeOrdersScope() : "";
+    if (!orderRead) {
       const shouldTimeout = method === "GET" && originalUrl.includes("/functions/v1/") && !init?.signal;
       try {
         return shouldTimeout ? await timedRead(nativeFetch, input, init) : await nativeFetch(input, init);
@@ -155,7 +177,8 @@ function installAdminFetchBoundary() {
           continue;
         }
 
-        await applyPaginationPayload(current.scope, response, current.requestSeq, current.token);
+        assertCurrentFilter(current);
+        if (current.scope) await applyPaginationPayload(current.scope, response, current.requestSeq, current.token);
         if (latestOrdersRequest?.token !== current.token) {
           current = latestOrdersRequest;
           continue;
@@ -168,13 +191,14 @@ function installAdminFetchBoundary() {
           continue;
         }
         // Keep the shared response unread so later stale callers can also clone it.
+        assertCurrentFilter(current);
         return response.clone();
       }
     } catch (error) {
       const state = scopes[current.scope];
-      if (current.requestSeq === state.requestSeq && latestOrdersRequest?.token === current.token) {
+      if (state && current.requestSeq === state.requestSeq && latestOrdersRequest?.token === current.token) {
         state.pending = false;
-        state.searchTruncated = false;
+        state.requestedPage = null;
         dispatchPagination(current.scope);
       }
       if (error?.name === "AbortError" || error?.name === "TimeoutError") throw new Error("관리자 서버 연결 시간이 초과되었습니다. 새로고침 후 다시 시도해 주세요.");
@@ -210,12 +234,12 @@ function ensurePager(scope) {
     pager.querySelector(`[${config.prev}]`)?.addEventListener("click", () => {
       const state = scopes[scope];
       if (state.pending || state.page <= 1) return;
-      state.page -= 1; state.pending = true; updatePager(scope); reloadScope(scope);
+      state.requestedPage = state.page - 1; state.pending = true; updatePager(scope); reloadScope(scope);
     });
     pager.querySelector(`[${config.next}]`)?.addEventListener("click", () => {
       const state = scopes[scope];
       if (state.pending || !state.hasMore) return;
-      state.page += 1; state.pending = true; updatePager(scope); reloadScope(scope);
+      state.requestedPage = state.page + 1; state.pending = true; updatePager(scope); reloadScope(scope);
     });
   }
   updatePager(scope);
@@ -241,6 +265,9 @@ function updatePager(scope) {
 
 function resetScopeToFirstPage(scope) {
   const state = scopes[scope];
+  state.requestSeq += 1;
+  state.pending = false;
+  state.requestedPage = null;
   state.page = 1;
   state.hasMore = false;
   state.searchTruncated = false;
@@ -249,8 +276,8 @@ function resetScopeToFirstPage(scope) {
 
 function scheduleFilteredReload(scope) {
   resetScopeToFirstPage(scope);
-  globalThis.clearTimeout(filterTimer);
-  filterTimer = globalThis.setTimeout(() => reloadScope(scope), 250);
+  globalThis.clearTimeout(filterTimers.get(scope));
+  filterTimers.set(scope, globalThis.setTimeout(() => reloadScope(scope), 250));
 }
 
 installAdminFetchBoundary();

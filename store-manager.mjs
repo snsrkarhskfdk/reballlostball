@@ -40,6 +40,7 @@ const state = {
   dashboard: null,
   products: [],
   orders: [],
+  shippingOrders: [],
   members: [],
   audit: null,
   settings: null,
@@ -215,7 +216,35 @@ function applyPermissions() {
   setTab(state.activeTab, { load: false });
 }
 
+// The console and its extension modules retain separate data, forms and async reads.
+// End their shared document on an identity boundary, including cross-tab sign-out.
+// Never display the previous operator's cached DOM while resolving the next roles.
+let retired = false;
+function retireConsole() {
+  if (retired) return;
+  retired = true;
+  Object.assign(state, {
+    session: null, roles: [], dashboard: null, products: [], orders: [], shippingOrders: [],
+    members: [], audit: null, settings: null, staff: [], uploadContext: null,
+  });
+  document.body.replaceChildren("관리자 세션을 다시 확인하고 있습니다.");
+}
+
+// A suspended tab can miss sign-out events in the browser history cache.
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted && state.session?.user?.id) retireConsole();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && retired) location.reload();
+});
+
 async function authorizeSession(session) {
+  if (retired) return;
+  if (state.session?.user?.id && state.session.user.id !== session?.user?.id) {
+    retireConsole();
+    location.reload();
+    return;
+  }
   state.session = session;
   if (!session?.user?.id) {
     state.roles = [];
@@ -227,6 +256,7 @@ async function authorizeSession(session) {
   } catch {
     state.roles = [];
   }
+  if (retired) return;
   if (!state.roles.some((role) => ADMIN_ROLES.has(role))) {
     showPanel("denied");
     return;
@@ -247,14 +277,18 @@ async function login(email, password) {
 }
 
 async function logout() {
-  await supabase?.auth.signOut();
-  Object.assign(state, {
-    session: null, roles: [], dashboard: null, products: [], orders: [], members: [], audit: null, settings: null, staff: [],
-  });
-  $("[data-user-label]").hidden = true;
-  $("[data-refresh-all]").hidden = true;
-  $$('[data-logout]').forEach((node) => { node.hidden = true; });
-  showPanel("login");
+  retireConsole();
+  try {
+    const result = await supabase.auth.signOut();
+    if (result?.error) throw result.error;
+    location.reload();
+  } catch {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "로그아웃 다시 시도";
+    retry.addEventListener("click", logout, { once: true });
+    document.body.replaceChildren("로그아웃을 확인할 수 없습니다. 이 기기를 다른 사람에게 넘기기 전에 다시 시도해 주세요. ", retry);
+  }
 }
 
 async function loadDashboard() {
@@ -489,21 +523,28 @@ async function loadOrders() {
   setBusy(true);
   try {
     const payload = await adminView("orders");
-    state.orders = payload.orders || [];
-    renderAllOrders();
-    renderShipping();
+    if (retired) return;
+    // Only the shipping endpoint scope applies the server-side environment filter.
+    // All-orders and background refreshes must never seed the dispatch controls.
+    if (payload.scope === "shipping") {
+      state.shippingOrders = payload.orders || [];
+      renderShipping();
+    } else if (payload.scope === "orders") {
+      state.orders = payload.orders || [];
+      renderAllOrders();
+    }
   } catch (error) {
-    toast(error?.message || "주문 정보를 불러오지 못했습니다.", { long: true });
+    if (error?.code !== "FILTER_SUPERSEDED") toast(error?.message || "주문 정보를 불러오지 못했습니다.", { long: true });
   } finally { setBusy(false); }
 }
 
 function filteredAllOrders() {
-  const q = state.ordersSearch.trim().toLowerCase();
+  const q = state.ordersSearch.trim().slice(0, 120).toLowerCase();
   return state.orders.filter((order) => {
     if (state.orderStatusFilter && order.status !== state.orderStatusFilter) return false;
     if (!q) return true;
     const address = addressValue(order);
-    const haystack = [order.order_no, address.name, address.phone, address.road, ...(order.order_items || []).map((item) => `${item.product_name} ${item.variant_name}`)].filter(Boolean).join(" ").toLowerCase();
+    const haystack = [order.order_no, address.name, address.phone, address.road, ...(order.order_items || []).map((item) => `${item.product_name || ""} ${item.variant_name || ""}`.trim())].filter(Boolean).join(" ").toLowerCase();
     return haystack.includes(q);
   });
 }
@@ -602,8 +643,10 @@ async function cancelOrder(card) {
 }
 
 function filteredShippingOrders() {
-  const q = state.shippingSearch.trim().toLowerCase();
-  return state.orders.filter((order) => {
+  const q = state.shippingSearch.trim().slice(0, 120).toLowerCase();
+  return state.shippingOrders.filter((order) => {
+    const env = order.paymentEnvironment ?? order.payment_environment;
+    if (!["LIVE", "TEST"].includes(env) || (order.payment_environment !== undefined && order.payment_environment !== env)) return false;
     if (!["paid", "shipping_ready", "shipped", "delivered"].includes(String(order.status))) return false;
     if (!q) return true;
     const a = addressValue(order);
@@ -745,14 +788,15 @@ async function saveSettings(event) {
 
 async function savePolicy(event) {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const policyForm = event.currentTarget;
+  const form = new FormData(policyForm);
   const slug = String(form.get("slug") || "").trim().toLowerCase();
   const title = String(form.get("title") || "").trim();
   const bodyMd = String(form.get("bodyMd") || "");
   setBusy(true);
   try {
     await adminAction("policySave", { slug, title, bodyMd, effectiveAt: new Date().toISOString() });
-    event.currentTarget.reset();
+    policyForm.reset();
     toast("새 정책 버전을 발행했습니다.");
     await Promise.all([loadSettings(), loadAudit()]);
   } catch (error) { toast(error?.message || "정책 발행에 실패했습니다.", { long: true }); }
@@ -891,10 +935,10 @@ async function boot() {
     return;
   }
   const { data: { session } } = await supabase.auth.getSession();
-  await authorizeSession(session);
   supabase.auth.onAuthStateChange((_event, nextSession) => {
     if (nextSession?.user?.id !== state.session?.user?.id) authorizeSession(nextSession);
   });
+  await authorizeSession(session);
 }
 
 boot();

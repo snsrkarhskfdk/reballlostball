@@ -55,8 +55,7 @@ function normalizedSearch(value: string | null): string {
 }
 
 function orderSearchText(order: AnyRow, canOrderPii: boolean, scope: OrderScope): string {
-  const safeParts = [order.order_no, order.status, order.payment_status, order.payment_method, order.payment_provider, order.total_krw];
-  if (!canOrderPii) return safeParts.join(" ").toLocaleLowerCase("ko-KR");
+  if (!canOrderPii) return String(order.order_no || "").toLocaleLowerCase("ko-KR");
   const address = (order.address_snapshot || {}) as AnyRow;
   const name = address.receiverName || address.receiver_name || address.name || "";
   const phone = address.receiverPhone || address.receiver_phone || address.phone || "";
@@ -67,16 +66,8 @@ function orderSearchText(order: AnyRow, canOrderPii: boolean, scope: OrderScope)
   const consoleParts = scope === "shipping"
     ? [order.order_no, name, phone, ...items.map((item) => item.product_name)]
     : [order.order_no, name, phone, road, ...items.map((item) => `${item.product_name || ""} ${item.variant_name || ""}`.trim())];
-  return [
-    consoleParts.filter(Boolean).join(" "),
-    ...safeParts,
-    road,
-    address.detailAddress || address.detail_address,
-    address.zipCode || address.zip_code || address.postalCode,
-    address.memo,
-    order.shipping_carrier,
-    order.tracking_number,
-  ].filter(Boolean).join(" ").toLocaleLowerCase("ko-KR");
+  // Filter on exactly the fields the visible list filters again after pagination.
+  return consoleParts.filter(Boolean).join(" ").toLocaleLowerCase("ko-KR");
 }
 
 function applyScopeStatus(params: URLSearchParams, scope: OrderScope, requestedStatus: string): void {
@@ -100,7 +91,7 @@ async function exactOrderSearch({ select, scope, requestedStatus, query }: {
 }): Promise<AnyRow[] | null> {
   const candidate = query.toUpperCase();
   if (!EXACT_ORDER_PATTERN.test(candidate)) return null;
-  const params = new URLSearchParams({ select, order: "created_at.desc", limit: "2", order_no: `eq.${candidate}` });
+  const params = new URLSearchParams({ select, order: "created_at.desc,id.desc", limit: "2", order_no: `eq.${candidate}` });
   applyScopeStatus(params, scope, requestedStatus);
   return serviceSelect<AnyRow[]>(`/rest/v1/orders?${params}`);
 }
@@ -118,7 +109,7 @@ async function pagedOrders({
 }): Promise<{ orders: AnyRow[]; hasMore: boolean; searchTruncated?: boolean }> {
   const pageOffset = (page - 1) * pageSize;
   if (!query) {
-    const params = new URLSearchParams({ select, order: "created_at.desc", limit: String(pageSize + 1), offset: String(pageOffset) });
+    const params = new URLSearchParams({ select, order: "created_at.desc,id.desc", limit: String(pageSize + 1), offset: String(pageOffset) });
     applyScopeStatus(params, scope, requestedStatus);
     const fetched = await serviceSelect<AnyRow[]>(`/rest/v1/orders?${params}`);
     return { orders: fetched.slice(0, pageSize), hasMore: fetched.length > pageSize };
@@ -134,7 +125,7 @@ async function pagedOrders({
   let scanned = 0;
   let exhausted = false;
   while (scanned < SEARCH_SCAN_MAX && matches.length < neededMatches) {
-    const params = new URLSearchParams({ select, order: "created_at.desc", limit: String(SEARCH_SCAN_CHUNK), offset: String(scanned) });
+    const params = new URLSearchParams({ select, order: "created_at.desc,id.desc", limit: String(SEARCH_SCAN_CHUNK), offset: String(scanned) });
     applyScopeStatus(params, scope, requestedStatus);
     const chunk = await serviceSelect<AnyRow[]>(`/rest/v1/orders?${params}`);
     for (const order of chunk) {

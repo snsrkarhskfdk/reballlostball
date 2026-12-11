@@ -128,7 +128,7 @@ test("Codex review blockers stay closed across auth, payment, order recovery and
   assert.match(runtime, /startNewActorAttempt/);
   assert.doesNotMatch(runtime, /pending\.body/);
   assert.doesNotMatch(runtime, /requestBodyFingerprint/);
-  assert.match(createOrderEdge, /recoverExistingOrder\(idempotencyKey, user\)/);
+  assert.match(createOrderEdge, /recoverExistingOrder\(idempotencyKey, user, keyEnvironment\)/);
   assert.match(createOrderEdge, /idempotency_key/);
   assert.match(createOrderEdge, /IDEMPOTENCY_ACTOR_MISMATCH/);
   assert.match(createOrderEdge, /racedRecovery/);

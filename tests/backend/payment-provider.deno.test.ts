@@ -41,6 +41,7 @@ import { handler as reconcileHandler } from "./edge-handlers/reconcile-payments.
 import { handler as adminShippingHandler } from "./edge-handlers/admin-shipping.ts";
 import { handler as adminOrdersPageHandler } from "./edge-handlers/admin-orders-page.ts";
 import { handler as adminConsoleHandler } from "./edge-handlers/admin-console.ts";
+import { handler as adminOpsExtraHandler } from "./edge-handlers/admin-ops-extra.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -383,7 +384,7 @@ Deno.test("payment-confirm HTTP flow handles mock success once and returns the i
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
-    if (name === "claim_payment_confirmation_v1") {
+    if (name === "claim_payment_confirmation_env_v1") {
       claims.push(body);
       return {
         totalKrw: 18_000,
@@ -394,7 +395,7 @@ Deno.test("payment-confirm HTTP flow handles mock success once and returns the i
         paymentStatus: finalized ? "done" : "in_progress",
       };
     }
-    if (name === "finalize_payment_confirmation_v1") {
+    if (name === "finalize_payment_confirmation_env_v1") {
       finalizeCount += 1;
       finalized = true;
       assert(
@@ -468,7 +469,7 @@ Deno.test("payment-confirm HTTP flow rejects a tampered amount before provider f
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
-    if (name === "claim_payment_confirmation_v1") {
+    if (name === "claim_payment_confirmation_env_v1") {
       return {
         totalKrw: 18_000,
         paymentMethod: "card",
@@ -514,18 +515,18 @@ Deno.test("payment-confirm HTTP flow records a definitive mock card failure with
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
-    if (name === "claim_payment_confirmation_v1") {
+    if (name === "claim_payment_confirmation_env_v1") {
       return {
         totalKrw: 18_000,
         paymentMethod: "card",
         attemptStatus: "started",
       };
     }
-    if (name === "fail_payment_confirmation_v1") {
+    if (name === "fail_payment_confirmation_env_v1") {
       failureBody = body;
       return {};
     }
-    if (name === "finalize_payment_confirmation_v1") {
+    if (name === "finalize_payment_confirmation_env_v1") {
       finalized = true;
       return {};
     }
@@ -573,7 +574,11 @@ Deno.test("virtual-account webhook moves waiting to deposited and makes a duplic
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
     }
-    if (name === "claim_payment_webhook_v1") {
+    if (name === "assert_order_payment_environment_v1") {
+      assertEqual(body.p_key_environment, "TEST", "mock webhook environment");
+      return "TEST";
+    }
+    if (name === "claim_payment_webhook_env_v1") {
       const key = String(body.p_dedupe_key);
       const existing = events.get(key);
       if (existing) {
@@ -590,7 +595,7 @@ Deno.test("virtual-account webhook moves waiting to deposited and makes a duplic
       eventKeys.set(eventId, key);
       return { eventId, processed: false, processing: false, duplicate: false };
     }
-    if (name === "apply_payment_webhook_v1") {
+    if (name === "apply_payment_webhook_env_v1") {
       const status = String(body.p_provider_status);
       appliedStatuses.push(status);
       const key = eventKeys.get(String(body.p_event_id));
@@ -1012,6 +1017,11 @@ Deno.test("auth endpoints throttle caller IP before CAPTCHA and protect subjects
       hmacSha256Hex(EDGE_ENV.AUTH_RATE_LIMIT_PEPPER, `${scenario.scope}:subject:${scenario.subject}`),
     ]);
     const events: string[] = [];
+    const emailScope = "auth_signup_email";
+    const emailEvents = scenario.edge === "signup-with-login-id" ? await Promise.all([
+      `${emailScope}:ip:${callerIp}`, `${emailScope}:subject:${scenario.body.email}`,
+    ].map(async (input) => `${emailScope}:${await hmacSha256Hex(EDGE_ENV.AUTH_RATE_LIMIT_PEPPER, input)}`)) : [];
+    let blockEmail = true;
     let blockPreLimit = true;
     const responder = rpcOnlyResponder(async (name, body) => {
       if (name !== "consume_edge_rate_limit_v1") {
@@ -1025,7 +1035,7 @@ Deno.test("auth endpoints throttle caller IP before CAPTCHA and protect subjects
       const scope = String(body.p_scope);
       events.push(`${scope}:${body.p_key_hash}`);
       return {
-        allowed: scope === preScope && !blockPreLimit,
+        allowed: (scope === preScope && !blockPreLimit) || (scope === emailScope && !blockEmail),
         retryAfter: 37,
         remaining: 0,
       };
@@ -1068,6 +1078,16 @@ Deno.test("auth endpoints throttle caller IP before CAPTCHA and protect subjects
         );
       }
 
+      if (scenario.edge === "signup-with-login-id") {
+        for (const mode of ["resend", undefined]) {
+          const offset = events.length;
+          assertRateLimited(await invokeJson(handler, scenario.edge, {
+            ...scenario.body, mode, captchaToken: "verified-captcha-token",
+          }));
+          assertEqual(events.slice(offset), [...preEvents, "captcha", ...emailEvents], "email quota must stop both paths before Auth");
+        }
+        blockEmail = false;
+      }
       const start = events.length;
       assertRateLimited(await invokeJson(handler, scenario.edge, {
         ...scenario.body,
@@ -1075,7 +1095,7 @@ Deno.test("auth endpoints throttle caller IP before CAPTCHA and protect subjects
       }));
       assertEqual(
         events.slice(start),
-        [...preEvents, "captcha", ...postEvents],
+        [...preEvents, "captcha", ...emailEvents, ...postEvents],
         `${scenario.edge} did not enforce its existing subject limit after CAPTCHA`,
       );
     }, {
@@ -1106,7 +1126,7 @@ Deno.test("transient database failures surface as retryable 5xx, not a definitiv
         () => new Response(JSON.stringify({ code, message: label }), { status: 400 }),
         async () => {
           try {
-            await rpc("finalize_payment_confirmation_v1", {});
+            await rpc("finalize_payment_confirmation_env_v1", {});
             return 0;
           } catch (error) {
             return Number((error as { status?: number }).status) || 0;
@@ -1122,7 +1142,7 @@ Deno.test("transient database failures surface as retryable 5xx, not a definitiv
       () => new Response("", { status: 503 }),
       async () => {
         try {
-          await rpc("finalize_payment_confirmation_v1", {});
+          await rpc("finalize_payment_confirmation_env_v1", {});
           return 0;
         } catch (error) {
           return Number((error as { status?: number }).status) || 0;
@@ -1144,7 +1164,7 @@ Deno.test("transient database failures surface as retryable 5xx, not a definitiv
         () => new Response(JSON.stringify({ code, message: code }), { status: 400 }),
         async () => {
           try {
-            await rpc("finalize_payment_confirmation_v1", {});
+            await rpc("finalize_payment_confirmation_env_v1", {});
             return 0;
           } catch (error) {
             return Number((error as { status?: number }).status) || 0;
@@ -1257,7 +1277,7 @@ Deno.test("payment environment is derived from the server secret key prefix and 
     return Promise.resolve();
   });
   await withEnvironment({ DENO_ENV: "test" }, () => {
-    assertEqual(shippablePaymentEnvironments(), ["LIVE", "TEST"], "explicit test runtime may ship TEST orders");
+    assertEqual(shippablePaymentEnvironments(), ["TEST"], "explicit test runtime ships TEST orders only");
     return Promise.resolve();
   });
 });
@@ -1287,7 +1307,7 @@ Deno.test("payment-cancel refuses TEST/UNKNOWN orders under a LIVE key before an
     assertEqual(claims.length, 1, `${scenario} claim count`);
     assertEqual(claims[0].p_key_environment, "LIVE", "server key environment, not a request field, is sent");
     assert(!rpcs.includes("claim_payment_cancellation_v1"), "Edge must not call the unguarded claim");
-    assert(!rpcs.includes("finalize_payment_cancellation_v1") && !rpcs.includes("fail_payment_cancellation_v1"),
+    assert(!rpcs.includes("finalize_payment_cancellation_env_v1") && !rpcs.includes("fail_payment_cancellation_env_v1"),
       "a refused environment must not book a cancellation outcome");
   }
 
@@ -1300,7 +1320,7 @@ Deno.test("payment-cancel refuses TEST/UNKNOWN orders under a LIVE key before an
       return { status: "cancel_requested", paymentKey: "mock-card-payment-key", cancelAmount: 18_000,
         canceledAmountBefore: 0, localOnly: false, paymentEnvironment: "TEST", paymentMethod: "card" };
     }
-    if (name === "finalize_payment_cancellation_v1") { finalized = true; return { status: "canceled" }; }
+    if (name === "finalize_payment_cancellation_env_v1") { finalized = true; return { status: "canceled" }; }
     throw new Error(`Unexpected RPC: ${name}`);
   });
   await withEdgeMocks(ok, async () => {
@@ -1323,7 +1343,7 @@ Deno.test("reconcile-payments sends only same-environment jobs to the provider a
   let claimBody: Record<string, unknown> = {};
   const responder = rpcOnlyResponder((name, body) => {
     if (name === "claim_payment_reconciliation_env_v1") { claimBody = body; return jobs; }
-    if (name === "complete_payment_reconciliation_v1") {
+    if (name === "complete_payment_reconciliation_env_v1") {
       const found = jobs.find((entry) => entry.paymentId === body.p_payment_id);
       completions.set(String(found?.orderNo), body);
       return null;
@@ -1345,7 +1365,7 @@ Deno.test("reconcile-payments sends only same-environment jobs to the provider a
 
 Deno.test("admin-shipping lets only the guarded RPC decide shippable environments", async () => {
   const handler = await edgeHandler("admin-shipping");
-  for (const [runtime, allowTest] of [["production", false], ["test", true]] as const) {
+  for (const [runtime, allowTest] of [["production", false], ["test", true], ["local", true], ["development", true], ["dev", true], ["", false], ["unexpected", false]] as const) {
     const bodies: Record<string, unknown>[] = [];
     const responder = rpcOnlyResponder((name, body) => {
       if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
@@ -1410,4 +1430,384 @@ Deno.test("admin payloads label payment environment and exclude TEST/UNKNOWN fro
     assertEqual(metrics.pendingShipping, 1, "TEST/UNKNOWN never pending shipment in production");
     assertEqual([metrics.testOrders, metrics.unclassifiedOrders], [1, 1], "excluded orders stay visible");
   }, LIVE_RUNTIME);
+});
+
+Deno.test("settlement and returns views exclude TEST/UNKNOWN and missing relationships", async () => {
+  const orders = [
+    { id: "live", payment_environment: "LIVE", total_krw: 10000 },
+    { id: "test", payment_environment: "TEST", total_krw: 20000 },
+    { id: "unknown", payment_environment: "UNKNOWN", total_krw: 40000 },
+    { id: "missing", total_krw: 80000 },
+  ];
+  const payments = orders.map((o) => ({
+    id: o.id, order_id: o.id, approved_amount: o.total_krw,
+    canceled_amount: 100, orders: { payment_environment: o.payment_environment },
+  }));
+  const refunds = orders.map((o) => ({
+    id: o.id, payment_id: o.id, cancel_amount: 100, refund_status: "completed",
+    payments: { orders: { payment_environment: o.payment_environment } },
+  }));
+  const responder = rpcOnlyResponder((name) => {
+    if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+    throw new Error(`Unexpected RPC: ${name}`);
+  }, adminOther((url) => {
+    if (url.pathname === "/rest/v1/orders") return orders;
+    if (url.pathname === "/rest/v1/payments") {
+      assertEqual(url.searchParams.get("orders.payment_environment"), "eq.LIVE", "filter before limit");
+      return [...payments, {
+        id: "unfunded", order_id: "unfunded", method: "virtual_account", status: "canceled",
+        approved_amount: null, canceled_amount: 18000, orders: { payment_environment: "LIVE" },
+      }];
+    }
+    if (url.pathname === "/rest/v1/payment_refunds") {
+      assertEqual(url.searchParams.get("payments.orders.payment_environment"), "eq.LIVE", "refund filter before limit");
+      return refunds;
+    }
+    if (url.pathname === "/rest/v1/return_requests") return [];
+    return undefined;
+  }));
+  await withEdgeMocks(responder, async () => {
+    const auth = { authorization: "Bearer owner-token" };
+    const settlement = await invokeJson(adminOpsExtraHandler, "admin-ops-extra?view=settlement", {}, auth, "GET");
+    assertEqual(settlement.response.status, 200, "settlement view");
+    assertEqual(settlement.payload.metrics, {
+      grossKrw: 10000, canceledKrw: 100, netKrw: 9900, completedRefundKrw: 100,
+      paymentCount: 2, refundCount: 1,
+    }, "LIVE metrics ignore canceled balances that were never approved");
+    const rows = settlement.payload.rows as Array<Record<string, unknown>>;
+    assertEqual(rows.map((p) => p.id), ["live", "unfunded"], "only LIVE rows");
+    assertEqual([rows[1].canceled_amount, rows[1].provider_canceled_amount], [0, 18000],
+      "the voided virtual account reverses no revenue, while retaining its provider balance");
+    assertEqual((settlement.payload.refunds as Array<Record<string, unknown>>).map((p) => p.id), ["live"], "only LIVE refunds");
+    const returns = await invokeJson(adminOpsExtraHandler, "admin-ops-extra?view=returns", {}, auth, "GET");
+    assertEqual(returns.response.status, 200, "returns view");
+    assertEqual((returns.payload.cancelableOrders as Array<Record<string, unknown>>).map((o) => o.id), ["live"], "only matching orders offered");
+  }, LIVE_RUNTIME);
+});
+
+Deno.test("webhook rejects environment mismatch before provider GET or webhook mutation", async () => {
+  let providerCalls = 0;
+  let mutationCalls = 0;
+  const responder = async (request: Request) => {
+    const name = supabaseRpcName(request);
+    if (name === "consume_edge_rate_limit_v1") return jsonResult({ allowed: true, retryAfter: 0 });
+    if (name === "assert_order_payment_environment_v1") {
+      const args = await requestJson(request);
+      assertEqual(args.p_key_environment, "LIVE", "assert uses server LIVE key");
+      return jsonResult({ status: 400, body: { code: "RBENV", message: "environment mismatch" } });
+    }
+    if (name) mutationCalls++;
+    else providerCalls++;
+    throw new Error("Unexpected provider or mutation");
+  };
+  await withEdgeMocks(responder, async () => {
+    const event = await invokeJson(paymentWebhookHandler, "payment-webhook", {
+      eventType: "PAYMENT_STATUS_CHANGED",
+      data: { paymentKey: "fixture-payment-key", orderId: "RB-TEST-1", totalAmount: 10000, status: "DONE" },
+    });
+    assertEqual(event.response.status, 409, "mismatched order rejected");
+    assertEqual(providerCalls, 0, "no provider GET");
+    assertEqual(mutationCalls, 0, "no webhook claim/apply");
+  }, LIVE_RUNTIME);
+});
+
+Deno.test("key-only webhook without local linkage retries without provider or database mutation", async () => {
+  let unexpected = 0;
+  const responder = async (request: Request) => {
+    if (supabaseRpcName(request) === "consume_edge_rate_limit_v1") return jsonResult({ allowed: true, retryAfter: 0 });
+    const url = new URL(request.url);
+    if (url.hostname === "supabase.test" && url.pathname === "/rest/v1/payments") return jsonResult([]);
+    unexpected++;
+    throw new Error("Unexpected provider or mutation");
+  };
+  await withEdgeMocks(responder, async () => {
+    const event = await invokeJson(paymentWebhookHandler, "payment-webhook", {
+      eventType: "PAYMENT_STATUS_CHANGED", data: { paymentKey: "fixture-payment-key" },
+    });
+    assertEqual(event.response.status, 503, "unlinked event remains retryable");
+    assertEqual(unexpected, 0, "no provider or mutation");
+  }, LIVE_RUNTIME);
+});
+
+
+Deno.test("isolated Toss credentials reject LIVE before provider construction", async () => {
+  for (const runtime of ["test", "local", "dev", "development", "production", "", "unexpected"]) {
+    const nonProduction = ["test", "local", "dev", "development"].includes(runtime);
+    const expected = nonProduction ? "test" : "live";
+    for (const secret of ["test_sk_fixture", "test_gsk_fixture", "live_sk_fixture", "live_gsk_fixture", "invalid", ""]) {
+      for (const client of ["test_ck_fixture", "test_gck_fixture", "live_ck_fixture", "live_gck_fixture", "invalid", ""]) {
+        await withEnvironment({
+          DENO_ENV: runtime, PAYMENT_PROVIDER: "toss_payments",
+          TOSS_SECRET_KEY: secret, TOSS_PAYMENTS_SECRET_KEY: null,
+          TOSS_PAYMENTS_CLIENT_KEY: client,
+        }, async () => {
+          const secretOK = new RegExp(`^${expected}_g?sk_`).test(secret);
+          const clientOK = new RegExp(`^${expected}_g?ck_`).test(client);
+          const result = (fn: () => unknown) => {
+            try { return fn(); } catch (error) { return (error as { code?: string }).code; }
+          };
+          await withFetchMock(() => { throw new Error("unexpected provider traffic"); }, async () => {
+            assertEqual(result(paymentKeyEnvironment), secretOK ? expected.toUpperCase() : "PAYMENT_CONFIG_MISSING", "environment boundary");
+            assertEqual(result(() => paymentProvider().name), secretOK ? "toss_payments" : "PAYMENT_CONFIG_MISSING", "provider constructor boundary");
+            assertEqual(paymentKeyEnvironmentOrNull(), secretOK ? expected.toUpperCase() : null, "read-only environment boundary");
+            assertEqual(result(tossClientKey), clientOK ? client : "PAYMENT_CONFIG_MISSING", "client boundary");
+          });
+        });
+      }
+    }
+  }
+  for (const [alias, expected] of [["test_sk_fixture", "TEST"], ["live_sk_fixture", "PAYMENT_CONFIG_MISSING"]]) {
+    await withEnvironment({
+      DENO_ENV: "test", PAYMENT_PROVIDER: "toss_payments",
+      TOSS_SECRET_KEY: null, TOSS_PAYMENTS_SECRET_KEY: alias,
+    }, () => {
+      let result: string;
+      try { result = paymentKeyEnvironment(); } catch (error) { result = (error as { code: string }).code; }
+      assertEqual(result, expected, "fallback secret must obey runtime boundary");
+      return Promise.resolve();
+    });
+  }
+});
+
+Deno.test("hosted dispatch requires an unexpired, single-use intent in the matching project, environment and Seoul", async () => {
+  const testRef = "aohziyemqxfhpbbqpicx";
+  const liveRef = "qbftalhhyfcndanrcwpy";
+  const dispatchId = crypto.randomUUID();
+  const testBody = { schedulerProjectRef: testRef, schedulerEnvironment: "TEST", limit: 3, dispatchId };
+  const liveBody = { ...testBody, schedulerProjectRef: liveRef, schedulerEnvironment: "LIVE" };
+  const seoul = "ap-northeast-2";
+  for (const [project, runtime, body, region, expected] of [
+    [testRef, "test", testBody, seoul, 200],
+    [testRef, "test", {}, seoul, 403],
+    [testRef, "test", liveBody, seoul, 403],
+    [testRef, "test", { ...testBody, schedulerEnvironment: "LIVE" }, seoul, 403],
+    [testRef, "test", { schedulerProjectRef: testRef }, seoul, 403],
+    [testRef, "test", testBody, "ap-northeast-1", 403],
+    [testRef, "test", testBody, null, 403],
+    [liveRef, "test", testBody, seoul, 403],
+    [liveRef, "test", {}, seoul, 403],
+    [testRef, "production", liveBody, seoul, 403],
+    [liveRef, "production", {}, seoul, 403],
+    [liveRef, "production", liveBody, seoul, 200],
+    [liveRef, "production", { ...liveBody, limit: 25 }, seoul, 403],
+    [liveRef, "production", { ...liveBody, orderId: "foreign" }, seoul, 403],
+    [liveRef, "production", { ...liveBody, dispatchId: "malformed" }, seoul, 403],
+  ] as const) {
+    let claims = 0;
+    let consumes = 0;
+    await withEdgeMocks(rpcOnlyResponder((name, args) => {
+      if (name === "consume_reconcile_dispatch_v1") {
+        assertEqual(args, { p_dispatch_id: dispatchId, p_project_ref: project, p_environment: runtime.toUpperCase() === "TEST" ? "TEST" : "LIVE" }, "intent scope");
+        return ++consumes === 1;
+      }
+      assertEqual(name, "claim_payment_reconciliation_env_v1", "unexpected scheduler RPC");
+      assertEqual(consumes, 1, "work must follow successful intent consumption");
+      assertEqual(args.p_limit, 3, "fixed batch");
+      claims++;
+      return [];
+    }), async () => {
+      const denied = await invokeJson(reconcileHandler, "reconcile-payments", body, { "x-reball-reconcile-secret": "legacy-credential-no-longer-trusted" });
+      assertEqual(denied.response.status, 403, "hosted legacy header was accepted");
+      assertEqual(consumes, 0, "legacy header consumed intent");
+      const result = await invokeJson(reconcileHandler, "reconcile-payments", body);
+      assertEqual(result.response.status, expected, "scheduler destination outcome");
+      const replay = await invokeJson(reconcileHandler, "reconcile-payments", body);
+      assertEqual(replay.response.status, 403, "used intent accepted twice");
+      assertEqual(claims, expected === 200 ? 1 : 0, "claim only after destination binding");
+      assertEqual(consumes, expected === 200 ? 2 : 0, "reject malformed inputs before RPC");
+    }, {
+      SUPABASE_URL: `https://${project}.supabase.co`, SB_REGION: region, DENO_ENV: runtime,
+      PAYMENT_PROVIDER: "toss_payments", PAYMENT_RECONCILE_SECRET: "legacy-credential-no-longer-trusted",
+      TOSS_SECRET_KEY: (runtime === "test" ? "test" : "live") + "_sk_synthetic",
+    });
+  }
+});
+
+Deno.test("direct cancellation never finalizes another order, key or amount from a provider response", async () => {
+  const handler = await edgeHandler("payment-cancel");
+  const orderNo = "RB-CANCEL-BIND-001";
+  const paymentKey = "synthetic-binding-key";
+  const base = { orderId: orderNo, paymentKey, totalAmount: 18000, status: "CANCELED", balanceAmount: 0 };
+  for (const change of [{ orderId: "OTHER-ORDER" }, { paymentKey: "other" }, { totalAmount: 20000 },
+    { balanceAmount: 1000 }, {}]) {
+    const matched = Object.keys(change).length === 0;
+    const outcomes: string[] = [];
+    const keys: string[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+      assertEqual(body.p_key_environment, "LIVE", "server environment on each cancellation transition");
+      if (name === "claim_payment_cancellation_env_v1") return {
+        paymentEnvironment: "LIVE", status: "cancel_requested", paymentKey,
+        cancelAmount: 18000, canceledAmountBefore: 0, totalKrw: 18000, paymentMethod: "card", localOnly: false,
+      };
+      if (name === "fail_payment_cancellation_env_v1") {
+        assertEqual(body.p_definitive, false, "uncertain provider state must reconcile");
+        outcomes.push("defer");
+        return {};
+      }
+      if (name === "finalize_payment_cancellation_env_v1") {
+        outcomes.push("finalize");
+        return { status: "canceled" };
+      }
+      throw new Error("unexpected cancellation RPC");
+    }, (req) => {
+      keys.push(req.headers.get("idempotency-key") || "");
+      return jsonResult({ ...base, ...change });
+    });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(handler, "payment-cancel", {
+        orderNo, reason: "synthetic cancellation", guestLookupToken: "synthetic-guest-token",
+      }, { "idempotency-key": "synthetic-attempt-key-0001" });
+      assertEqual(result.response.status, matched ? 200 : 502, "provider response binding");
+    }, LIVE_RUNTIME);
+    assertEqual(outcomes, [matched ? "finalize" : "defer"], "only matching evidence can finalize");
+    assert(keys.length === 1 && keys[0].startsWith("cancel_"), "missing provider idempotency key");
+  }
+});
+
+Deno.test("reconciliation uses the same retry key, bounded backoff and manual review on inconsistent provider evidence", async () => {
+  const handler = await edgeHandler("reconcile-payments");
+  const secret = "synthetic-scheduler-secret-at-least-32";
+  const job = {
+    paymentId: crypto.randomUUID(), leaseToken: crypto.randomUUID(), orderNo: "RB-RETRY-ENV-001",
+    paymentKey: "synthetic-retry-key", paymentEnvironment: "TEST", amount: 18000,
+    hasActiveCancel: true, cancelAttemptKey: "stable-original-cancel-key", cancelReason: "synthetic",
+    cancelAmount: 18000, canceledAmountBefore: 0, orderStatus: "cancel_requested", paymentMethod: "card",
+  };
+  const providerKeys: string[] = [];
+  for (const scenario of ["bad-get", "bad-ledger", "retry", "review", "success"]) {
+    const outcome: (number | string)[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      assertEqual(body.p_key_environment, "TEST", "each RPC checks the server environment");
+      if (name === "claim_payment_reconciliation_env_v1") {
+        return [{ ...job, cancelReconcileAttempts: scenario === "review" ? 8 : 2 }];
+      }
+      if (name === "verify_reconciliation_retry_env_v1") {
+        assertEqual(body.p_lease_token, job.leaseToken, "check lease immediately before retry");
+        return true;
+      }
+      if (name === "complete_payment_reconciliation_env_v1") {
+        outcome.push(Number(body.p_next_seconds));
+      } else if (name === "mark_payment_cancellation_review_env_v1") {
+        outcome.push("review");
+      } else if (name === "finalize_payment_cancellation_env_v1") {
+        assertEqual(body.p_idempotency_key, job.cancelAttemptKey, "finalize the same attempt");
+        outcome.push("finalize");
+      } else throw new Error("unexpected reconciliation mutation");
+      return {};
+    }, (req) => {
+      const row = { paymentKey: job.paymentKey, totalAmount: job.amount, orderId: job.orderNo };
+      if (req.method === "GET") return jsonResult({ ...row, status: "DONE",
+        orderId: scenario === "bad-get" ? "OTHER-ORDER" : job.orderNo,
+        balanceAmount: scenario === "bad-ledger" ? 17000 : job.amount });
+      providerKeys.push(req.headers.get("idempotency-key") || "");
+      return jsonResult({ ...row, status: "CANCELED", balanceAmount: scenario === "success" ? 0 : 1000 });
+    });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(handler, "reconcile-payments", { limit: 1 }, { "x-reball-reconcile-secret": secret });
+      assertEqual(result.response.status, 200, scenario);
+      assertEqual(result.payload.reconciled, scenario === "success" ? 1 : 0, "only matching provider result settles");
+      assertEqual(result.payload.failed, scenario === "bad-get" ? 1 : 0, "report provider mismatch");
+    }, { PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "test_sk_synthetic", PAYMENT_RECONCILE_SECRET: secret });
+    assertEqual(outcome, [scenario === "success" ? "finalize"
+      : scenario === "review" || scenario === "bad-ledger" ? "review" : 120], scenario);
+  }
+  assertEqual(providerKeys, Array(3).fill(job.cancelAttemptKey), "only consistent GET allows a stable-key retry");
+});
+
+Deno.test("terminal cancellation replays stay private and never initiate another provider call", async () => {
+  const handler = await edgeHandler("payment-cancel");
+  for (const attemptStatus of ["failed", "partially_succeeded", "manual_review", "succeeded"]) {
+    const complete = attemptStatus === "succeeded";
+    let external = 0;
+    const responder = rpcOnlyResponder((name) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true };
+      if (name === "claim_payment_cancellation_env_v1") return {
+        orderNo: "RB-REPLAY-001", paymentEnvironment: "LIVE", status: complete ? "canceled" : "paid",
+        duplicate: true, attemptStatus, paymentKey: "synthetic-private-value",
+        cancelAmount: 18000, totalKrw: 18000, canceledAmountBefore: 0, localOnly: false,
+      };
+      throw new Error("unexpected RPC on replay");
+    }, () => { external++; throw new Error("unexpected external request"); });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(handler, "payment-cancel", {
+        orderNo: "RB-REPLAY-001", reason: "synthetic refund", guestLookupToken: "synthetic-guest-token",
+      }, { "idempotency-key": "synthetic-replay-001" });
+      assertEqual(result.response.status, complete ? 200 : 409, "only a completed cancellation reports success");
+      assert(!JSON.stringify(result.payload).includes("synthetic-private-value"), "provider key leaked");
+    }, LIVE_RUNTIME);
+    assertEqual(external, 0, "terminal replay must not contact provider");
+  }
+});
+
+Deno.test("reconciliation time and lease fences prevent late, exhausted or stale cancellation retries", async () => {
+  const secret = "synthetic-scheduler-secret-at-least-32";
+  const now = Date.now;
+  for (const scenario of ["slow-claim", "slow-get", "lost-lease", "slow-lease", "exhausted"]) {
+    const job = {
+      paymentId: crypto.randomUUID(), leaseToken: crypto.randomUUID(), orderNo: "RB-RETRY-LATE",
+      paymentKey: "synthetic-binding-key", paymentEnvironment: "TEST", amount: 18000,
+      hasActiveCancel: true, cancelAttemptKey: "stable-original-cancel-key", cancelReason: "synthetic",
+      cancelAmount: 18000, canceledAmountBefore: 0, orderStatus: "cancel_requested", paymentMethod: "card",
+      cancelReconcileAttempts: scenario === "exhausted" ? 9 : 1,
+    };
+    let offset = 0;
+    const calls: string[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      if (name === "claim_payment_reconciliation_env_v1") {
+        assertEqual(body.p_limit, 3, "bound even a caller-supplied large limit");
+        if (scenario === "slow-claim") offset = 310000;
+        return [job];
+      }
+      if (name === "verify_reconciliation_retry_env_v1") {
+        calls.push("lease");
+        if (scenario === "slow-lease") offset += 11000;
+        return scenario !== "lost-lease";
+      }
+      if (name === "complete_payment_reconciliation_env_v1") {
+        calls.push("defer");
+        return null;
+      }
+      if (name === "mark_payment_cancellation_review_env_v1") {
+        calls.push("manual");
+        return {};
+      }
+      throw new Error("unexpected late-worker mutation");
+    }, (req) => {
+      calls.push(req.method);
+      if (scenario === "slow-get") offset = 46000;
+      return jsonResult({ paymentKey: job.paymentKey, totalAmount: job.amount, orderId: job.orderNo, status: "DONE" });
+    });
+    try {
+      Date.now = () => now() + offset;
+      await withEdgeMocks(responder, async () => {
+        const result = await invokeJson(reconcileHandler, "reconcile-payments", { limit: 999 }, { "x-reball-reconcile-secret": secret });
+        assertEqual(result.payload.deferred, 1, scenario);
+      }, { PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: "test_sk_synthetic", PAYMENT_RECONCILE_SECRET: secret });
+    } finally {
+      Date.now = now;
+    }
+    assertEqual(calls, scenario === "slow-claim" ? ["defer"]
+      : scenario === "slow-get" ? ["GET", "defer"]
+      : scenario === "exhausted" ? ["GET", "manual"] : ["GET", "lease"], scenario);
+  }
+});
+
+Deno.test("hosted checkout, provider, cancel and shipping reject cloned credentials and missing runtime markers", async () => {
+  const prod = "https://qbftalhhyfcndanrcwpy.supabase.co";
+  const test = "https://aohziyemqxfhpbbqpicx.supabase.co";
+  for (const [url, runtime] of [[prod, "test"], [test, null], [test, "production"],
+    ["https://other-project.supabase.co", "test"], [null, "production"], ["https://supabase.test", "test"]] as const) {
+    const prefix = runtime === "test" ? "test" : "live";
+    await withEnvironment({ SUPABASE_URL: url, DENO_ENV: runtime, SB_REGION: "ap-northeast-2",
+      PAYMENT_PROVIDER: "toss_payments", TOSS_SECRET_KEY: prefix + "_sk_fixture",
+      TOSS_PAYMENTS_CLIENT_KEY: prefix + "_ck_fixture" }, async () => {
+      for (const action of [paymentKeyEnvironment, paymentProvider, tossClientKey, shippablePaymentEnvironments]) {
+        let code = "";
+        try { action(); } catch (error) { code = (error as { code: string }).code; }
+        assertEqual(code, "PAYMENT_PROJECT_MISMATCH", "cross-host credentials accepted");
+      }
+      assertEqual(paymentKeyEnvironmentOrNull(), null, "wrong project cannot advertise cancellation");
+    });
+  }
 });

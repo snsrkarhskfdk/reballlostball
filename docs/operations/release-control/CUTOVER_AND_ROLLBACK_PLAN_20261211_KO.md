@@ -1,46 +1,53 @@
-# LIVE 전환·롤백 계획 — 2026-12-11 (계획만, 실행 전 승인 필요)
+# 결제 환경 전환과 복원 절차
 
-새 버전 번호 없음. 이 문서는 `FINAL_LAUNCH_CONTROL_KO.md`의 FINAL CUTOVER 절이 가리키는 상세 계획이다.
+[출시 관제](FINAL_LAUNCH_CONTROL_KO.md)에서 승인을 확인한 작업에만 사용한다. 운영 최신 REVIEW는 `e058d43`, 배포 ID는 `dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd`다. 재개할 때 배포 ID와 프로젝트를 다시 대조한다.
 
-## 1. 현재 사실 (읽기 전용 확인, `receipts/PROD_STATE_SNAPSHOT_20261211.json`)
-- 운영 Edge 19개는 모두 09-08 이전 코드다(17개는 저장소 함수와 대응, `site`·`site-header-test`는 대응 없음). 후보와 같은 코드가 아니다.
-- 크론 2개 정상. 정산 크론은 2분마다 Edge `reconcile-payments`를 호출하고 200과 `{claimed:0,...}`을 받는다. 이는 크론→Edge→비밀 검증→DB 함수 경로가 새 DB(migration 8건 적용 후)에서도 동작한다는 증거다. **토스 호출 경로는 대기열이 비어 있어 아직 증명되지 않았다.** 서울 리전 확인도 마찬가지다.
-- 운영 빌드는 설계상 LIVE 키가 없으면 실패한다(`scripts/public-config.mjs`: 운영 빌드에 `live_ck_` 필수, Turnstile test 키 금지). 따라서 **후보 프런트는 LIVE 키를 넣기 전에는 운영에 배포되지 않는다.** 이것이 "LIVE 키 강제"이며 제거하지 않는다.
-- 현재 운영 REVIEW 프런트(`dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd`)는 TEST 키라 실결제가 일어나지 않는다. 즉 전환 전까지 결제창은 자연스럽게 "잠긴" 상태다.
+## 1. 격리 환경을 먼저 검증한다
 
-## 2. 지금(비용안 보류 중) 할 수 있는 것
-1. 완료: 운영 상태 스냅샷, 반품 문구 배포, 정산 경로 일부 증거.
-2. 가능: 후보 Edge 17개의 전환 전 점검표 정리, 롤백 세트 준비(Edge 소스는 배포 직전에 `get_edge_function`으로 받아 저장).
-3. 불가(결정·입력 대기): 격리 환경 검증(TEST Supabase 복원 = 비용안), 새 백업(DB 비밀번호), 토스 콘솔 대조, LIVE 키, PG 승인.
+1. 승인된 전용 TEST 프로젝트와 허용된 ref를 대조한다. 기존 TEST가 복구되지 않으면 새 ref에 대한 코드·SQL·테스트 검토와 별도 비용 승인이 필요하다. 다른 프로젝트를 중지하지 않는다.
+2. 복제나 전체 이력 실행 전 크론과 외부 통신을 차단한다. 원본 `20260828060000`에는 운영 호출이 있다. `node docs/operations/release-control/tools/check_hosted_test_replay.mjs`가 차단하면 호스팅 DB에 일괄 재생하지 않는다. 관리형 환경에서 격리를 증명할 수 없으면 중단한다. 기존 예약·대기 중인 HTTP 요청·웹훅·메일·Vault·Auth·Storage를 점검한다. 고객 자료, 운영 비밀, 실제 발송 수단은 가져오지 않는다.
+3. 합성 데이터만 사용한다. `DENO_ENV=test`, 플랫폼의 `SUPABASE_URL`, TEST용 결제 클라이언트·서버 키 쌍, TEST 콜백과 관리자 계정을 대조한다. 아래 2~4절을 TEST용으로 연습한다. 실증 허용 시에만 TEST 목적지 통신을 연다.
+4. 회원·비회원별 구매→승인 재전송→취소 재전송, 재고 10→9→10과 환불 1회 기록, 가상계좌 미입금 취소, 잘못된 금액·환경·권한, 웹훅 중복, 만료, 429 복구, PC·모바일 복귀와 배송 상태를 시험한다. TEST 배송 전이는 격리 프로젝트에서만 모의 처리한다. 실제 택배 접수는 하지 않는다. 토스 TEST 내역·로컬 상태·재고가 일치해야 한다.
 
-## 3. 전환 순서 (모든 선행 조건 충족 후)
-선행 조건: ① PG 승인 ② 비용안 확정·Pro 전환 ③ 새 백업 성공 ④ 격리 환경에서 후보 Edge 17개 + 후보 프런트 시험 통과 ⑤ LIVE 키 준비(사용자) ⑥ 후보 SHA 하나로 고정, 정확 SHA의 Full QA 성공.
+## 2. Edge 범위와 복구본을 잠근다
 
-1. 롤백 세트 저장: 현 운영 Edge 19개 소스, 현 Edge 비밀 이름 목록, Vercel 환경 변수 이름 목록, 운영 프런트 `dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd`.
-2. **(12-11 정정)** 후보 Edge는 운영 런타임에서 `live_sk_` 키가 아니면 결제를 거부한다(원본 코드 `TossPaymentsProvider`의 LIVE 키 강제, 격리 코드의 `paymentKeyEnvironment()`도 같음). 따라서 **TEST 비밀로 운영에 후보 Edge를 먼저 배포할 수 없다**(배포하면 지금의 TEST 결제창이 503). 후보 Edge의 호환·동작 실증은 격리 환경(`DENO_ENV=test`)에서만 한다. 격리 환경이 없으면 운영 배포 시점이 곧 첫 실증이므로 별도 승인 사항으로 올린다.
-3. 사용자가 직접 입력: Supabase Edge Secrets에 LIVE `TOSS_SECRET_KEY`, Vercel에 `TOSS_CLIENT_KEY=live_ck_…`와 운영 Turnstile 키. **Edge 17개 배포 + migration(서울 리전, TEST/LIVE 격리) 적용 + LIVE 비밀 입력 + 프런트 배포를 하나의 작업 시간대에** 한다. 중간 상태에서는 결제가 실패하지만 돈은 움직이지 않는다. 격리 migration 적용 직후 기존 주문 9건은 UNKNOWN이 되어 매출·배송·환불·정산에서 빠진다. 토스 콘솔 대조 후 `admin_classify_order_payment_environment_v1`로 분류한다(승인 후).
-4. 후보 프런트를 운영에 배포(`reviewNotice` 제거 포함). 빌드가 실패하면 키가 빠진 것이므로 키를 확인한다.
-5. 별도 승인 후 실결제 1건 → 즉시 환불. 정산 크론 로그와 주문·결제 상태 대조.
-6. 이상이 있으면 아래 롤백.
+| 목적 | 대상 | 확인 |
+|---|---|---|
+| 가입·인증 | `signup-with-login-id`, `login-with-identifier`, `auth-assist`, `check-login-id` | 입력 검증·호출 제한·인증 복구·이메일 429 |
+| 주문 | `create-order`, `get-order`, `guest-order-lookup` | 유효 세션과 소유자 또는 비회원 증빙, 재시도와 개인정보 최소화 |
+| 결제 | `prepare-payment`, `payment-confirm`, `payment-webhook`, `payment-cancel`, `reconcile-payments` | 프로젝트·환경·권한·금액, 사업자 응답 대조, 중복 및 재시도 |
+| 관리 | `admin-members`, `admin-shipping`, `admin-console`, `admin-orders-page`, `admin-ops-extra` | 앱에서 세션과 업무별 권한 검증, 미인증·일반 회원·권한 부족 거부 |
 
-## 4. 롤백
-- 프런트: `dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd`(또는 그 이전 `dpl_14XKhES381Da1nxPmSVJcLjkp8nB`)로 되돌린다.
-- Edge: 1단계에서 저장한 소스를 재배포.
-- 키: TEST 키로 복귀(결제창이 다시 TEST로 열림). 실결제가 이미 발생했다면 환불 절차는 사용자 승인으로 진행한다.
-- DB: 되돌리지 않는다. 8건의 migration은 되돌릴 때 P0 취약 함수가 되살아나므로 `forensic_vulnerable_…_DO_NOT_APPLY.sql`은 절대 재적용하지 않는다.
+- `supabase/config.toml`의 17개는 `verify_jwt=false`다. 게이트웨이에서 JWT 유효성을 보장하지 않으므로 각 함수에서 세션·소유권·역할 또는 공개 흐름별 증빙을 검사한다. 호스팅 부정 시험에 변조된 JWT와 만료된 토큰도 포함한다. 별도 함수 `site`와 `site-header-test`는 배포·삭제하지 않는다.
+- 승인 직전 운영 19개를 다시 읽어 저장소 밖 개인 전용 EFS 폴더에 함수별 `<slug>.json`으로 저장한다. 파일에는 `slug, version, verify_jwt, ezbr_sha256, files[{name,content}]`를 보존한다. 함수별 공통 파일 버전이 다르므로 합치지 않는다. 원격 import 5개는 지정 커밋과 의존 소스까지 별도로 보관한다.
+- 전체 Git 이력이 있는 저장소 루트에서 `node docs/operations/release-control/tools/check_edge_snapshot.mjs <비공개폴더>`를 실행한다. [기준 지문](receipts/EDGE_ROLLBACK_20261211.json)과 달라지면 재검토한다. 지문만으로 원본을 복원할 수 없다. 격리 환경에서 실제 복구 연습까지 마쳐야 한다. 비밀 이름·권한·버전은 별도 비공개 목록으로 확인하고 값은 소유자가 직접 복구한다.
 
-## 5. 지금 못 하는 것에 대한 명시
-격리 환경 검증, 토스 호출 경로(서울 리전), 후보 Edge의 운영 호환 실측, 새 백업, EFS 복구 확인은 **하지 않았다.** 결과를 PASS로 적지 않는다.
+## 3. 전환 작업 시간대
 
-## 6. 백업·복원 범위 (12-11 정리, 실제 새 복원은 하지 않음)
-기준: R07 백업 `reball_prod_20261210T115153Z.dump`(3,182,238 B, EFS, 사용자 PC 로컬)와 격리 복원 PASS 기록(`receipts/R07_20261210_*.json`).
-- **덤프에 들어 있는 것**: public 테이블 데이터와 스키마, 함수, 정책, 권한(복원 후 행 수 9/9/4/4/72, P0 함수 md5 일치로 확인).
-- **덤프로 복원되지 않는 것(복원 오류 11건의 정체)**: `pg_cron`, `pg_net`, `supabase_vault` 확장 객체. 복원 후 직접 다시 만들어야 한다.
-  1. 확장 3개를 대시보드에서 켠다.
-  2. 크론 2개: `supabase/migrations/20260827093500_expire_order_reservations_cron.sql`, `20260828060000_payment_reconcile_scheduler.sql`(+ 서울 리전판 `20261211000000_…`)의 `cron.schedule` 문만 재실행한다. 크론 명령은 지문(md5)으로 원본과 대조한다(`receipts/PROD_STATE_SNAPSHOT_20261211.json`).
-  3. Vault 비밀 `reball_payment_reconcile_scheduler`: 값은 덤프에 없다. 새 무작위 값을 만들어 Vault에 넣는다(Edge는 해시로 대조하므로 Edge 쪽 값은 따로 필요 없음). 값은 채팅·Git·로그에 남기지 않는다.
-  4. Edge Function 19개와 Edge Secrets: 소스는 롤백 세트(3절 1단계)에서, 비밀 값은 사용자가 직접 재입력한다.
-  5. 권한: 역할 비밀번호는 덤프에 없다. 복원 후 `tools/PROD_FINGERPRINT.sql` 결과를 기준 파일 `receipts/PROD_FINGERPRINT_BASELINE_20261211.json`과 `tools/compare_fingerprint.mjs`로 대조한다.
-- **복구 수단**: EFS 암호화 덤프는 같은 Windows 계정에서만 열린다. 계정·인증서를 잃으면 열 수 없으므로, 복호화 가능한 인증서 내보내기를 사용자가 직접 보관해야 한다(채팅으로 보내지 않음).
-- **새 백업**: 선행 조건 ③. 사용자가 DB 비밀번호를 창에서 직접 입력해 `tools/R07_backup_export.ps1`(또는 `R07_export_v2.cmd`)로 실행한다. 사용자 데이터는 GitHub·CI에 올리지 않는다.
-- **이관·복원 전후 비교**: 위 지문 SQL을 전·후에 실행해 `node tools/compare_fingerprint.mjs before.json after.json`이 IDENTICAL이어야 한다. migration으로 함수가 바뀌는 구간(TEST/LIVE 격리 migration 등)에서는 함수 digest·migrations 항목 차이가 예상 변경인지 별도로 기록한다.
+1. 운영에서는 PG 승인과 결제수단, 격리 검증, 최신 백업과 복원, 롤백 담당자, 정확한 SHA의 CI 성공, 작업 창 승인을 먼저 확인한다. 신규 주문·결제·관리자 변경을 동결한다. 웹훅의 안전한 재전송을 확보하고 기존 작업을 비운다. 승인된 범위에서 기존 정산 예약을 중지하고 미완료 승인·취소, 처리 중 웹훅, 예약, 임대, 대기 중 HTTP 요청을 모두 대조한다. 불명 건이 있으면 진행하지 않는다.
+2. 기존 운영 스키마에서만 [사전점검 SQL](evidence/REBALL_LIVE_PREFLIGHT_20261211.sql)을 읽기 전용으로 실행한다. 기존 리전 누락은 교정 대상으로 기록하고, 기존 거래와 Storage 수동 확인을 생략하지 않는다. 운영 TEST 키 상태에서 후보 Edge만 먼저 배포하면 결제가 차단된다.
+3. 적용 이력과 SHA를 확인해 `20261211000000` → `20261211010000` → `20261211020000` 순서로 미적용분만 실행한다. 첫 단계는 이전 크론을 제거하고 새 작업을 비활성 상태로 둔다. 다음 단계는 주문 환경을 기록하고 마지막 단계는 옛 쓰기 RPC와 11개 테이블의 직접 변경을 제한한다. 중간에 요청을 열지 않는다.
+4. [전환 검사](tools/VERIFY_CUTOVER.sql)에서 `ready_for_isolated_probe=true`, 함수 59건, 불일치·직접 쓰기 충돌 0을 확인한다. 이는 제한된 점검을 시작할 조건이다. 기존 건은 UNKNOWN으로 유지한다. 거래번호·금액·취소 이력을 토스 양쪽 환경과 대조하고 승인된 건만 DB 소유자가 유효한 담당자와 사유를 넣어 `admin_classify_order_payment_environment_v1`로 감사 기록과 함께 처리한다. 미확인 건은 보류하고 재고는 별도 승인 없이 변경하지 않는다.
+5. 같은 작업 창 안에서 소유자가 환경별 키, 웹훅·콜백·환불 암호화 설정, Turnstile을 직접 확인한다. 운영은 LIVE 키 쌍만 허용한다. 일치하는 Edge 17개와 프런트를 반영하고 이전 자격 증명을 폐기·교체한다. 캐시·기존 세션까지 확인한다. 일반 판매는 닫은 채 인증·상품·반품 경로와 권한을 확인한다.
+
+## 4. 서울 리전과 재조정
+
+- 소유자는 독립된 관리 화면에서 프로젝트 ref·환경을 확인하고 해당 DB의 `select system_identifier from pg_catalog.pg_control_system()` 결과를 비공개로 대조한다. 물리 복제본은 ID가 같을 수 있으므로 망 격리가 선행한다. 외부 요청에서 전달받은 값으로 대체하지 않는다.
+- [리전 지정](https://supabase.com/docs/guides/functions/regional-invocation)은 `x-region`을 사용한다. 승인 시에만 `private.dispatch_reconciliation_v1(ref, environment, verified_cluster_id, 'ap-northeast-2')`로 1회 호출한다. 커밋 후 전송된다. 응답 `x-sb-edge-region`과 플랫폼 실행 리전, 요청 번호·소비 기록·업무 결과를 모두 확인한다. 단발 시험 중 정기 작업 부재 경보는 예상한다. 실제 승인·환불은 각각 별도 승인 대상이다.
+- 새 요청에는 재사용 비밀이 없다. 프로젝트·환경·클러스터가 일치하는 소유자 등록 요청만 90초 이내 1회 소비한다. 요청에서 거래를 지정하거나 처리량을 바꿀 수 없다. 이전 인증 헤더는 거절한다. 큐·응답은 관측 수단이므로 위변조나 유실이 의심되면 독립 기록과 대조한다.
+- 단발 성공 후 별도 승인으로 `private.activate_reconciliation_v1(ref, environment, verified_cluster_id)`를 실행한다. 2분마다 최대 3건, 전송 제한 75초, 임대 300초다. 45초 경과 후 새 외부 호출을 시작하지 않는다. 취소 재시도 직전 임대 잔여 30초 초과와 현재 작업을 확인하고 같은 멱등 키를 사용한다. 최대 8회와 수동 검토 기준을 지킨다.
+- [감시 SQL](tools/RECONCILE_MONITOR.sql)로 30분간 요청별 응답·실제 리전·소비·처리 수·실패·대기·임대·주문 금액과 상태를 본다. `TRANSPORT_ONLY`는 빈 큐다. 누락, 오류, 지연, 중복, 불일치, 수동 검토는 판매 보류 사유다. 판매자는 해당 건의 출고·재시도를 멈추고 토스와 주문을 대조해 담당자 한 명에게 넘긴다. TEST 토스 결과와 별도 승인된 LIVE 결제·환불 대조를 각각 기록한 뒤 일반 판매를 연다.
+
+## 5. 중단과 복귀
+
+- 환경·권한·고객 노출·금액·재고·응답 리전·정산 이상이 있으면 신규 주문을 동결한다. 오작동 작업은 승인 범위에서 중지하고 이미 전송된 요청·임대·콜백을 대조한다. 토스 처리 여부가 불명확하면 다시 누르지 않는다.
+- 실거래가 없음을 확인한 경우에만 DB와 호환이 입증된 REVIEW 프런트·Edge·환경 설정을 함께 복구한다. 과거 권한이나 취약 함수를 되살리지 않는다. 호환이 불명확하면 동결 상태에서 수정한다.
+- LIVE 거래가 있거나 처리 여부가 불명확하면 TEST 키로 전환하거나 과거 덤프로 덮어쓰지 않는다. LIVE 거래의 조회·정산·웹훅을 안전하게 유지하고 승인된 개별 건만 정정한다. 재개는 대조와 독립 승인 뒤에 한다.
+
+## 6. 백업·확장 객체·이관
+
+1. 12월 10일 R07은 일부 데이터와 함수 검증까지다. 확장 객체 오류 11건이 있었으므로 전체 복구 성공으로 간주하지 않는다. 개인용 Windows 고정 NTFS 디스크, EFS와 본인 전용 ACL을 확인한다. `cipher /x`로 복구 인증서와 개인 키를 암호화해 분리 보관하고 격리 계정에서 시험 파일을 복호화한다. 인증서·암호·실데이터는 전송하지 않는다.
+2. [도구 폴더](tools)에서 신뢰할 수 있는 서명된 PostgreSQL 17 실행 파일을 지정한다. 별도 PowerShell 창에서 `powershell -NoProfile -File .\R07_backup_export.ps1 -PgBin "<도구 경로>"`를 실행하고 숨김 입력창에만 DB 암호를 직접 입력한다. 덤프·영수증과 SHA-256을 대조한다.
+3. 외부망이 차단된 Windows에서 `powershell -NoProfile -File .\R07_restore_verify.ps1 -PgBin "<도구 경로>" -Dump "<개인 덤프 경로>"`를 실행한다. 오류·경고·행 수 불일치·종료나 정리 실패가 있으면 중단한다. 상세 로그는 비공개로 유지한다.
+4. `pg_cron`은 예약 정의와 활성 상태, `pg_net`은 네트워크 권한·요청 처리, `supabase_vault`는 확장과 필요한 비밀을 각각 검증한다. 복구 중에는 실행을 차단한다. 예약 만료 작업도 대상과 시각 확인 후에만 켠다. 과거 운영 URL이 들어간 크론이나 옛 스케줄러 비밀을 재생성하지 않는다.
+5. 역할·소유자·GRANT·RLS·함수·Auth·Storage 실제 파일과 접근 권한·Edge·환경 설정을 별도로 검증한다. [이관 절차](MIGRATE_PROD_DB_ORG_PLAN_20261211_KO.md)의 새 전후 지문을 대조한다. DB 덤프와 지문만으로 전체 서비스 복구를 확정하지 않는다.

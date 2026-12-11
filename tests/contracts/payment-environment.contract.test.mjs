@@ -8,6 +8,7 @@ const preflight = read("docs/operations/release-control/evidence/REBALL_LIVE_PRE
 const edge = (name) => read(`supabase/functions/${name}/index.ts`);
 const NEW_FUNCTIONS = [
   "stamp_order_payment_environment_v1(text, text)",
+  "create_order_env_v1(uuid, text, text, jsonb, jsonb, public.payment_method, public.payment_provider, text, text)",
   "assert_order_payment_environment_v1(text, text)",
   "admin_classify_order_payment_environment_v1(uuid, text, text, text, boolean)",
   "claim_payment_cancellation_env_v1(text, uuid, text, text, text, text, text, text)",
@@ -57,20 +58,33 @@ test("preflight-pinned RPC bodies are untouched; wrappers call them and then che
   assert.match(migration, /'PAYMENT_ENVIRONMENT_UNKNOWN' else 'PAYMENT_ENVIRONMENT_MISMATCH'/);
   assert.match(migration, /p_allow_reclassify boolean default false/);
   assert.match(migration, /already classified; explicit reclassification required/);
-  assert.match(migration, /created_at < now\(\) - interval '15 minutes'/, "legacy UNKNOWN orders cannot be stamped");
+  const stamp = migration.match(/function public\.stamp_order_payment_environment_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.match(stamp, /raise exception using errcode = 'RBENV'/);
+  assert.doesNotMatch(stamp, /created_at|write_order_payment_environment/);
+  const atomic = migration.match(/function public\.create_order_env_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.match(atomic, /v_result := public\.create_order_v1\(/);
+  assert.match(atomic, /where idempotency_key = p_idempotency_key and order_no = v_result ->> 'orderNo' for update/);
+  assert.match(atomic, /if v_result -> 'duplicate' = 'false'::jsonb then/);
+  assert.match(atomic, /v_order\.payment_environment is distinct from 'UNKNOWN'/);
+  assert.match(atomic, /elsif v_result -> 'duplicate' is distinct from 'true'::jsonb\s+or v_order\.payment_environment is distinct from p_key_environment/);
+  assert.ok(atomic.indexOf("public.create_order_v1(") < atomic.indexOf("private.write_order_payment_environment("));
+  assert.doesNotMatch(atomic, /exception\s+when|created_at|commit;/i);
 });
 
 test("Edge functions take the environment from the server key and use only guarded RPCs", () => {
   const createOrder = edge("create-order");
-  assert.match(createOrder, /stamp_order_payment_environment_v1/);
-  assert.match(createOrder, /p_key_environment: paymentKeyEnvironment\(\)/);
+  assert.match(createOrder, /"create_order_env_v1"/);
+  assert.match(createOrder, /"assert_order_payment_environment_v1"/);
+  assert.doesNotMatch(createOrder, /"create_order_v1"|"stamp_order_payment_environment_v1"/);
+  assert.match(createOrder, /p_key_environment: keyEnvironment/);
+  assert.equal(createOrder.match(/paymentKeyEnvironment\(\)/g)?.length, 1);
   for (const name of ["create-order", "payment-cancel", "reconcile-payments", "prepare-payment", "payment-confirm", "admin-shipping"]) {
     assert.doesNotMatch(edge(name), /body\.(paymentEnvironment|payment_environment|keyEnvironment)/, name);
   }
   const cancel = edge("payment-cancel");
   assert.match(cancel, /"claim_payment_cancellation_env_v1"/);
   assert.doesNotMatch(cancel, /"claim_payment_cancellation_v1"/);
-  assert.ok(cancel.indexOf("claim.paymentEnvironment !== keyEnvironment") < cancel.indexOf("paymentProvider().cancel"));
+  assert.match(cancel, /claim\.paymentEnvironment !== keyEnvironment[\s\S]+?await provider\.cancel\(/);
   const reconcile = edge("reconcile-payments");
   assert.match(reconcile, /"claim_payment_reconciliation_env_v1"/);
   assert.doesNotMatch(reconcile, /"claim_payment_reconciliation_v1"/);
@@ -91,4 +105,15 @@ test("revenue and member totals count LIVE only; admin UI badges every order", (
   const manager = read("store-manager.mjs");
   assert.equal(manager.match(/\$\{paymentEnvironmentBadge\(order\)\}/g)?.length, 3);
   assert.match(manager, /data-payment-environment=/);
+});
+
+
+test("shipping environments are exclusive and SQL denies null/mismatched classification", () => {
+  const body = migration.match(/create or replace function public\.admin_update_shipping_env_v1\([\s\S]+?\n\$\$;/)?.[0] || "";
+  assert.ok(body.includes("if p_allow_test is null or v_environment is distinct from (case when p_allow_test then 'TEST' else 'LIVE' end) then"));
+  assert.ok(body.indexOf("public.admin_update_shipping_v1(") < body.indexOf("if p_allow_test is null"), "preserve inner authorization before environment decision");
+  assert.match(body, /raise exception using errcode = 'RBENV'/);
+  assert.doesNotMatch(body, /v_environment = 'LIVE' or/);
+  const shared = read("supabase/functions/_shared/payments.ts");
+  assert.match(shared, /function shippablePaymentEnvironments\(\): PaymentEnvironment\[\] \{\s*assertPaymentProject\(\);\s*return isExplicitNonProductionRuntime\(\) \? \["TEST"\] : \["LIVE"\];/);
 });

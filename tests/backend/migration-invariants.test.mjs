@@ -239,7 +239,7 @@ test("nonterminal confirmation results stay reconciliable and unknown cancellati
   assert.match(confirm, /disposition === "terminal_failure"[\s\S]+p_definitive: definitive/i);
   assert.match(reconcile, /provider\.cancel\([\s\S]+idempotencyKey: attemptKey/i);
   assert.match(reconcile, /MAX_CANCEL_RECONCILE_ATTEMPTS\s*=\s*8/i);
-  assert.match(reconcile, /mark_payment_cancellation_review_v1/i);
+  assert.match(reconcile, /mark_payment_cancellation_review_env_v1/i);
   assert.match(migration, /add column if not exists reconcile_attempts integer not null default 0/i);
   assert.match(migration, /payment_cancel_manual_review/i);
 });
@@ -367,7 +367,7 @@ test("a webhook worker never marks an event owned by another worker as failed", 
     "utf8",
   );
   // eventId must only be captured after the processing lease is won, otherwise the shared
-  // catch block calls mark_payment_webhook_failed_v1 on the owning worker's event.
+  // catch block calls mark_payment_webhook_failed_env_v1 on the owning worker's event.
   assert.match(
     webhookFunction,
     /if \(claim\.processing\) \{[\s\S]+?\}\s+eventId = cleanString\(claim\.eventId, 36\);/,
@@ -376,7 +376,7 @@ test("a webhook worker never marks an event owned by another worker as failed", 
     webhookFunction,
     /eventId = cleanString\(claim\.eventId, 36\);[\s\S]{0,400}if \(claim\.processing\)/,
   );
-  assert.match(webhookFunction, /if \(eventId\) \{\s+await rpc\("mark_payment_webhook_failed_v1"/);
+  assert.match(webhookFunction, /if \(eventId && keyEnvironment\) \{\s+await rpc\("mark_payment_webhook_failed_env_v1"/);
 });
 
 test("the payment return page boots from a path redirect and reads the settled payment status", () => {

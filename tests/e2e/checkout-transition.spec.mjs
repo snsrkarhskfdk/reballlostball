@@ -86,6 +86,7 @@ test("checkout keeps address and method through pending, failure and same-key re
     order: { id: "synthetic-db-order", orderNo: orderId, status: "payment_ready", paymentStatus: "ready", totalKrw: 18500, items: [] } } });
   await expect(page).toHaveURL(new RegExp(`#/order/${orderId}$`));
   await expect(page.locator("body")).toContainText(orderId);
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("reball.pendingOrderAttempt.v1"))).toBeNull();
 });
 
 test("invalid shipping details never create an order and can be corrected", async ({ page }) => {
@@ -103,4 +104,22 @@ test("invalid shipping details never create an order and can be corrected", asyn
   await form.locator('[type="submit"]').click();
   await expect.poll(() => requests).toBe(1);
   await expect(form.locator('[type="submit"]')).toBeEnabled();
+});
+
+test("truncated create-order response survives an older order route and a reload", async ({ page }) => {
+  const form = await checkoutHarness(page);
+  const requests = [];
+  const key = "reball.pendingOrderAttempt.v1";
+  await page.route("**/functions/v1/create-order", route => {
+    requests.push(route.request().headers()["idempotency-key"]);
+    return route.fulfill({ status: 200, contentType: "application/json", body: '{"order":' });
+  });
+  await form.locator('[type="submit"]').click();
+  await expect.poll(() => requests.length).toBe(1);
+  await expect(form.locator('[type="submit"]')).toBeEnabled();
+  await page.goto("/#/order/RB-UNRELATED-ORDER");
+  await page.reload();
+  const pending = await page.evaluate(name => JSON.parse(sessionStorage.getItem(name)), key);
+  expect(pending?.idempotencyKey).toBe(requests[0]);
+  expect(pending?.serverAccepted).toBe(false);
 });
