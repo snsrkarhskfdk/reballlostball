@@ -1,0 +1,161 @@
+{
+  "captured": "2026-12-11 (read-only: list_edge_functions + SELECT only)",
+  "project": "qbftalhhyfcndanrcwpy",
+  "edge_functions": [
+    {
+      "slug": "admin-console",
+      "version": 4,
+      "updated": "2026-09-08 19:41 KST",
+      "ezbr_sha256_prefix": "a7e1e6c9"
+    },
+    {
+      "slug": "signup-with-login-id",
+      "version": 5,
+      "updated": "2026-07-11 15:00 KST",
+      "ezbr_sha256_prefix": "e1eaadb2"
+    },
+    {
+      "slug": "admin-orders-page",
+      "version": 2,
+      "updated": "2026-09-08 20:40 KST",
+      "ezbr_sha256_prefix": "66bdc4bd"
+    },
+    {
+      "slug": "reconcile-payments",
+      "version": 5,
+      "updated": "2026-08-28 14:50 KST",
+      "ezbr_sha256_prefix": "3529cf62"
+    },
+    {
+      "slug": "guest-order-lookup",
+      "version": 4,
+      "updated": "2026-07-11 14:59 KST",
+      "ezbr_sha256_prefix": "d9fdcefb"
+    },
+    {
+      "slug": "site-header-test",
+      "version": 5,
+      "updated": "2026-06-03 00:00 KST",
+      "ezbr_sha256_prefix": "3fb4022d"
+    },
+    {
+      "slug": "admin-members",
+      "version": 7,
+      "updated": "2026-09-08 19:41 KST",
+      "ezbr_sha256_prefix": "e58183f1"
+    },
+    {
+      "slug": "check-login-id",
+      "version": 2,
+      "updated": "2026-09-08 20:40 KST",
+      "ezbr_sha256_prefix": "5acb1162"
+    },
+    {
+      "slug": "login-with-identifier",
+      "version": 7,
+      "updated": "2026-07-11 14:59 KST",
+      "ezbr_sha256_prefix": "4d065898"
+    },
+    {
+      "slug": "get-order",
+      "version": 4,
+      "updated": "2026-07-11 14:58 KST",
+      "ezbr_sha256_prefix": "b928c3db"
+    },
+    {
+      "slug": "payment-webhook",
+      "version": 5,
+      "updated": "2026-08-28 14:40 KST",
+      "ezbr_sha256_prefix": "f71f2950"
+    },
+    {
+      "slug": "payment-confirm",
+      "version": 6,
+      "updated": "2026-09-01 19:53 KST",
+      "ezbr_sha256_prefix": "4dfb82ed"
+    },
+    {
+      "slug": "site",
+      "version": 5,
+      "updated": "2026-06-02 23:56 KST",
+      "ezbr_sha256_prefix": "1fd44efa"
+    },
+    {
+      "slug": "admin-shipping",
+      "version": 5,
+      "updated": "2026-09-03 14:11 KST",
+      "ezbr_sha256_prefix": "1f22a330"
+    },
+    {
+      "slug": "create-order",
+      "version": 4,
+      "updated": "2026-07-11 14:59 KST",
+      "ezbr_sha256_prefix": "88b94c01"
+    },
+    {
+      "slug": "payment-cancel",
+      "version": 4,
+      "updated": "2026-07-11 14:59 KST",
+      "ezbr_sha256_prefix": "612182e0"
+    },
+    {
+      "slug": "admin-ops-extra",
+      "version": 4,
+      "updated": "2026-09-08 19:41 KST",
+      "ezbr_sha256_prefix": "fc2bb054"
+    },
+    {
+      "slug": "prepare-payment",
+      "version": 6,
+      "updated": "2026-09-01 19:52 KST",
+      "ezbr_sha256_prefix": "0ad073b1"
+    },
+    {
+      "slug": "auth-assist",
+      "version": 5,
+      "updated": "2026-07-11 14:59 KST",
+      "ezbr_sha256_prefix": "403e88b2"
+    }
+  ],
+  "edge_note": "19 active, all verify_jwt=false, latest deploy 2026-09-08 KST; slug 'site' and 'site-header-test' have no repo counterpart. Full bundle hashes are available from list_edge_functions at cutover time; source for rollback must be fetched with get_edge_function BEFORE any deploy.",
+  "cron": [
+    {
+      "jobid": 1,
+      "name": "reball-expire-order-reservations",
+      "schedule": "*/5 * * * *",
+      "active": true,
+      "cmd_md5": "143b86b44f403a752ba398b1fefb54d4"
+    },
+    {
+      "jobid": 2,
+      "name": "reball-payment-reconciliation",
+      "schedule": "*/2 * * * *",
+      "active": true,
+      "cmd_md5": "fb8d871f66720c3514eb51ce4534eac3",
+      "uses": "net.http + vault secret"
+    }
+  ],
+  "vault_secret_names": [
+    "reball_payment_reconcile_scheduler"
+  ],
+  "vault_values_read": false,
+  "extensions": [
+    "pg_cron",
+    "pg_net",
+    "pg_stat_statements",
+    "pgcrypto",
+    "plpgsql",
+    "supabase_vault",
+    "uuid-ossp"
+  ],
+  "row_counts": {
+    "orders": 9,
+    "payments": 9
+  },
+  "reconcile_evidence": {
+    "last_5_http_responses": "status 200 each, body {claimed:0,reconciled:0,deferred:0,failed:0}, 2026-12-11 02:58-03:06 UTC, after the 8 migrations",
+    "meaning": "cron->Edge->secret check->claim RPC works with old Edge code + new DB. NOT proof of provider (Toss) reachability: queue was empty so no outbound Toss call was exercised.",
+    "region": "Seoul/provider-call path unverified; needs one TEST reconcile job in an isolated or approved TEST run"
+  },
+  "secrets_in_file": false
+}
