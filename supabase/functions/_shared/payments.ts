@@ -37,7 +37,7 @@ export type ProviderPayment = Record<string, unknown>;
 export function tossClientKey(): string {
   const key = (Deno.env.get("TOSS_PAYMENTS_CLIENT_KEY") || "").trim();
   const valid = isExplicitNonProductionRuntime()
-    ? /^(test|live)_(?:g?ck)_/.test(key)
+    ? /^test_(?:g?ck)_/.test(key)
     : /^live_(?:g?ck)_/.test(key);
   if (!valid) throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
   return key;
@@ -51,18 +51,27 @@ export function assertMockPaymentProviderAllowed(): void {
 
 export type PaymentEnvironment = "TEST" | "LIVE";
 
-// Server-side only: derived from the configured Toss SECRET key prefix, never from a request.
-// Production runtimes accept only live_* keys (see TossPaymentsProvider), so they are LIVE.
+// The same credential boundary is used by classification and provider construction.
+// Explicit non-production runtimes must never contact Toss with LIVE credentials.
+function configuredTossSecret(): string {
+  const key = Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "";
+  const valid = isExplicitNonProductionRuntime()
+    ? /^test_(?:g?sk)_/.test(key)
+    : /^live_(?:g?sk)_/.test(key);
+  if (!valid) throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  return key;
+}
+
+// Server-side only: derived from the validated runtime and configured secret, never a request.
 export function paymentKeyEnvironment(): PaymentEnvironment {
   const provider = cleanString(Deno.env.get("PAYMENT_PROVIDER") || "toss_payments", 40).toLowerCase();
   if (provider === "mock") {
     assertMockPaymentProviderAllowed();
     return "TEST";
   }
-  const secretKey = Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "";
-  if (/^live_g?sk_/.test(secretKey)) return "LIVE";
-  if (/^test_g?sk_/.test(secretKey) && isExplicitNonProductionRuntime()) return "TEST";
-  throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  if (provider !== "toss_payments") throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  configuredTossSecret();
+  return isExplicitNonProductionRuntime() ? "TEST" : "LIVE";
 }
 
 // For read-only admin views: an unconfigured key must not break the console.
@@ -135,11 +144,7 @@ class TossPaymentsProvider implements PaymentProvider {
 
   constructor() {
     this.baseUrl = (Deno.env.get("TOSS_PAYMENTS_API_URL") || "https://api.tosspayments.com").replace(/\/$/, "");
-    const secretKey = Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "";
-    if (!isExplicitNonProductionRuntime() && !/^live_(?:g?sk)_/.test(secretKey)) {
-      throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "운영 결제에는 Toss LIVE secret key가 필요합니다.");
-    }
-    this.authorization = tossAuthorizationHeader(secretKey);
+    this.authorization = tossAuthorizationHeader(configuredTossSecret());
   }
 
   private headers(idempotencyKey?: string): Headers {
