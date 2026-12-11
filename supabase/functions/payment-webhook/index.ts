@@ -6,9 +6,9 @@ import {
   stableStringify,
 } from "../_shared/core.ts";
 import { jsonResponse, publicErrorResponse, readJson, safeLog } from "../_shared/http.ts";
-import { normalizedProviderResult, paymentProvider } from "../_shared/payments.ts";
+import { normalizedProviderResult, paymentKeyEnvironment, paymentProvider } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
-import { rpc } from "../_shared/supabase.ts";
+import { rpc, serviceSelect } from "../_shared/supabase.ts";
 
 Deno.serve(async (req: Request) => {
   let eventId = "";
@@ -48,6 +48,32 @@ Deno.serve(async (req: Request) => {
     }
     if (!paymentKey) throw new HttpError(400, "INVALID_WEBHOOK", "Webhook payment key is missing");
 
+    // Never use a provider key for a known TEST/UNKNOWN order in LIVE mode.
+    // A key-only notification must first resolve an existing local payment.
+    // If not linked yet, return a retryable failure; do not guess its environment.
+    if (!orderNo) {
+      const params = new URLSearchParams({
+        select: "orders!inner(order_no)",
+        toss_payment_key: `eq.${paymentKey}`,
+        limit: "2",
+      });
+      const local = await serviceSelect<Array<{ orders?: { order_no?: string } }>>(
+        `/rest/v1/payments?${params}`,
+      );
+      if (local.length !== 1 || !local[0]?.orders?.order_no) {
+        throw new HttpError(503, "WEBHOOK_ORDER_NOT_LINKED", "Webhook order linkage is not ready");
+      }
+      orderNo = cleanString(local[0].orders.order_no, 64).toUpperCase();
+    }
+    if (!/^[A-Z0-9_-]{6,64}$/.test(orderNo)) {
+      throw new HttpError(400, "INVALID_WEBHOOK", "Webhook order identity is invalid");
+    }
+    const keyEnvironment = paymentKeyEnvironment();
+    await rpc("assert_order_payment_environment_v1", {
+      p_order_no: orderNo,
+      p_key_environment: keyEnvironment,
+    });
+
     // General payment webhooks do not carry a payment HMAC signature. Re-query Toss
     // with the server secret and use that authoritative object.
     const provider = paymentProvider();
@@ -64,13 +90,17 @@ Deno.serve(async (req: Request) => {
           totalAmount: embedded.totalAmount ?? embedded.amount ?? body.amount,
         })
       : normalizedProviderResult(await provider.get(paymentKey));
-    orderNo = authoritative.orderId || orderNo;
-    if (!orderNo || authoritative.paymentKey !== paymentKey || !Number.isSafeInteger(authoritative.amount) || authoritative.amount < 1) {
+    if (authoritative.orderId !== orderNo || authoritative.paymentKey !== paymentKey || !Number.isSafeInteger(authoritative.amount) || authoritative.amount < 1) {
       throw new HttpError(403, "WEBHOOK_VERIFICATION_FAILED", "Webhook verification failed");
     }
     if (!new Set(["READY", "IN_PROGRESS", "WAITING_FOR_DEPOSIT", "DONE", "CANCELED", "PARTIAL_CANCELED", "ABORTED", "EXPIRED"]).has(authoritative.status)) {
       throw new HttpError(422, "UNSUPPORTED_PAYMENT_STATUS", "Unsupported payment status");
     }
+    // Recheck after the remote read, before claiming or applying a payment event.
+    await rpc("assert_order_payment_environment_v1", {
+      p_order_no: orderNo,
+      p_key_environment: keyEnvironment,
+    });
     const secretHash = authoritative.secret ? await sha256Hex(authoritative.secret) : null;
     const transmissionId = cleanString(req.headers.get("tosspayments-webhook-transmission-id"), 240);
     const dedupeKey = transmissionId

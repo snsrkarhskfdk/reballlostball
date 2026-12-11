@@ -7,6 +7,7 @@ import {
   readJson,
   safeLog,
 } from "../_shared/http.ts";
+import { paymentKeyEnvironmentOrNull } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, serviceSelect, sessionUser } from "../_shared/supabase.ts";
 
@@ -34,11 +35,18 @@ function requireAny(roles:Role[], allowed:Set<Role>, message="관리자 권한�
 async function returnsView(roles:Role[]):Promise<Row> {
   requireAny(roles,ORDER,"취소·반품 정보를 조회할 권한이 없습니다.");
   const [requests, orders] = await Promise.all([
-    serviceSelect<Row[]>(`/rest/v1/return_requests?select=id,order_id,request_type,reason,status,resolution_note,requested_by,handled_by,requested_at,handled_at,updated_at,orders(order_no,total_krw,status,payment_status)&order=requested_at.desc&limit=500`),
-    serviceSelect<Row[]>(`/rest/v1/orders?select=id,order_no,status,payment_status,payment_method,total_krw,refund_amount,created_at&status=in.(paid,partially_canceled)&order=created_at.desc&limit=500`),
+    serviceSelect<Row[]>(`/rest/v1/return_requests?select=id,order_id,request_type,reason,status,resolution_note,requested_by,handled_by,requested_at,handled_at,updated_at,orders(order_no,total_krw,status,payment_status,payment_environment)&order=requested_at.desc&limit=500`),
+    serviceSelect<Row[]>(`/rest/v1/orders?select=id,order_no,status,payment_status,payment_method,payment_environment,total_krw,refund_amount,created_at&status=in.(paid,partially_canceled)&order=created_at.desc&limit=500`),
   ]);
-  const canCancel = hasAny(roles,PAYMENT);
-  return { requests, cancelableOrders: orders.map((o)=>({...o,canCancel})), canCancel };
+  const environment = paymentKeyEnvironmentOrNull();
+  const canCancel = hasAny(roles,PAYMENT) && environment !== null;
+  return {
+    requests,
+    cancelableOrders: orders
+      .filter((o) => canCancel && o.payment_environment === environment)
+      .map((o) => ({ ...o, canCancel: true })),
+    canCancel,
+  };
 }
 async function inquiriesView(roles:Role[]):Promise<Row> {
   requireAny(roles,CS,"고객 문의를 조회할 권한이 없습니다.");
@@ -61,20 +69,28 @@ async function posView(roles:Role[]):Promise<Row> {
 }
 async function settlementView(roles:Role[]):Promise<Row> {
   requireAny(roles,PAYMENT,"매출·환불 집계를 조회할 권한이 없습니다.");
-  const [payments, refunds, orders] = await Promise.all([
-    serviceSelect<Row[]>(`/rest/v1/payments?select=id,order_id,status,method,requested_amount,approved_amount,canceled_amount,approved_at,canceled_at,created_at&order=created_at.desc&limit=5000`),
-    serviceSelect<Row[]>(`/rest/v1/payment_refunds?select=id,payment_id,cancel_reason,cancel_amount,refund_status,requested_at,completed_at&order=requested_at.desc&limit=5000`),
-    serviceSelect<Row[]>(`/rest/v1/orders?select=id,order_no,total_krw,shipping_krw,refund_amount,status,payment_status,created_at&order=created_at.desc&limit=5000`),
+  const [paymentRows, refundRows, orderRows] = await Promise.all([
+    serviceSelect<Row[]>(`/rest/v1/payments?select=id,order_id,status,method,requested_amount,approved_amount,canceled_amount,approved_at,canceled_at,created_at,orders!inner(payment_environment)&orders.payment_environment=eq.LIVE&order=created_at.desc&limit=5000`),
+    serviceSelect<Row[]>(`/rest/v1/payment_refunds?select=id,payment_id,cancel_reason,cancel_amount,refund_status,requested_at,completed_at,payments!inner(orders!inner(payment_environment))&payments.orders.payment_environment=eq.LIVE&order=requested_at.desc&limit=5000`),
+    serviceSelect<Row[]>(`/rest/v1/orders?select=id,order_no,total_krw,shipping_krw,refund_amount,status,payment_status,payment_environment&payment_environment=eq.LIVE&order=created_at.desc&limit=5000`),
   ]);
+  // The DB filters before LIMIT. Also fail closed if the upstream payload lacks
+  // the expected relationship or contains a different environment.
+  const isLiveOrder = (row: unknown): boolean =>
+    row !== null && typeof row === "object" && !Array.isArray(row)
+      && (row as Row).payment_environment === "LIVE";
+  const payments = paymentRows.filter((p) => isLiveOrder(p.orders));
+  const refunds = refundRows.filter((r) => isLiveOrder((r.payments as Row | null)?.orders));
+  const orders = orderRows.filter(isLiveOrder);
   const grossKrw = payments.reduce((sum,p)=>sum+Number(p.approved_amount||0),0);
   const canceledKrw = payments.reduce((sum,p)=>sum+Number(p.canceled_amount||0),0);
   const completedRefundKrw = refunds.filter((r)=>String(r.refund_status)==="completed").reduce((sum,r)=>sum+Number(r.cancel_amount||0),0);
   const orderMap = new Map(orders.map((o)=>[String(o.id),o]));
-  const rows = payments.slice(0,1200).map((p)=>({ ...p, order: orderMap.get(String(p.order_id)) || null }));
+  const rows = payments.slice(0,1200).map(({ orders: _environment, ...p })=>({ ...p, order: orderMap.get(String(p.order_id)) || null }));
   return {
     metrics: { grossKrw, canceledKrw, netKrw: grossKrw-canceledKrw, completedRefundKrw, paymentCount: payments.length, refundCount: refunds.length },
     rows,
-    refunds,
+    refunds: refunds.map(({ payments: _environment, ...refund }) => refund),
   };
 }
 async function reviewsView(roles:Role[]):Promise<Row> {

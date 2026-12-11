@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "git": {
     "deploymentEnabled": {
-      "repair/mr-dr01-harness-declare-scope": false
+      "repair/mr-dr01-harness-declare-scope": false,
+      "audit/final-payment-isolation-closure": false
     }
   },
   "buildCommand": "npm run build",

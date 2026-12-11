@@ -41,6 +41,7 @@ import { handler as reconcileHandler } from "./edge-handlers/reconcile-payments.
 import { handler as adminShippingHandler } from "./edge-handlers/admin-shipping.ts";
 import { handler as adminOrdersPageHandler } from "./edge-handlers/admin-orders-page.ts";
 import { handler as adminConsoleHandler } from "./edge-handlers/admin-console.ts";
+import { handler as adminOpsExtraHandler } from "./edge-handlers/admin-ops-extra.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -572,6 +573,10 @@ Deno.test("virtual-account webhook moves waiting to deposited and makes a duplic
   const responder = rpcOnlyResponder(async (name, body) => {
     if (name === "consume_edge_rate_limit_v1") {
       return { allowed: true, retryAfter: 0 };
+    }
+    if (name === "assert_order_payment_environment_v1") {
+      assertEqual(body.p_key_environment, "TEST", "mock webhook environment");
+      return "TEST";
     }
     if (name === "claim_payment_webhook_v1") {
       const key = String(body.p_dedupe_key);
@@ -1409,5 +1414,96 @@ Deno.test("admin payloads label payment environment and exclude TEST/UNKNOWN fro
     assertEqual(metrics.paidTodayCount, 1, "paid count is LIVE only");
     assertEqual(metrics.pendingShipping, 1, "TEST/UNKNOWN never pending shipment in production");
     assertEqual([metrics.testOrders, metrics.unclassifiedOrders], [1, 1], "excluded orders stay visible");
+  }, LIVE_RUNTIME);
+});
+
+Deno.test("settlement and returns views exclude TEST/UNKNOWN and missing relationships", async () => {
+  const orders = [
+    { id: "live", payment_environment: "LIVE", total_krw: 10000 },
+    { id: "test", payment_environment: "TEST", total_krw: 20000 },
+    { id: "unknown", payment_environment: "UNKNOWN", total_krw: 40000 },
+    { id: "missing", total_krw: 80000 },
+  ];
+  const payments = orders.map((o) => ({
+    id: o.id, order_id: o.id, approved_amount: o.total_krw,
+    canceled_amount: 100, orders: { payment_environment: o.payment_environment },
+  }));
+  const refunds = orders.map((o) => ({
+    id: o.id, payment_id: o.id, cancel_amount: 100, refund_status: "completed",
+    payments: { orders: { payment_environment: o.payment_environment } },
+  }));
+  const responder = rpcOnlyResponder((name) => {
+    if (name === "consume_edge_rate_limit_v1") return { allowed: true, retryAfter: 0 };
+    throw new Error(`Unexpected RPC: ${name}`);
+  }, adminOther((url) => {
+    if (url.pathname === "/rest/v1/orders") return orders;
+    if (url.pathname === "/rest/v1/payments") {
+      assertEqual(url.searchParams.get("orders.payment_environment"), "eq.LIVE", "filter before limit");
+      return payments;
+    }
+    if (url.pathname === "/rest/v1/payment_refunds") {
+      assertEqual(url.searchParams.get("payments.orders.payment_environment"), "eq.LIVE", "refund filter before limit");
+      return refunds;
+    }
+    if (url.pathname === "/rest/v1/return_requests") return [];
+    return undefined;
+  }));
+  await withEdgeMocks(responder, async () => {
+    const auth = { authorization: "Bearer owner-token" };
+    const settlement = await invokeJson(adminOpsExtraHandler, "admin-ops-extra?view=settlement", {}, auth, "GET");
+    assertEqual(settlement.response.status, 200, "settlement view");
+    assertEqual(settlement.payload.metrics, {
+      grossKrw: 10000, canceledKrw: 100, netKrw: 9900, completedRefundKrw: 100,
+      paymentCount: 1, refundCount: 1,
+    }, "settlement metrics count LIVE only");
+    assertEqual((settlement.payload.rows as Array<Record<string, unknown>>).map((p) => p.id), ["live"], "only LIVE rows");
+    assertEqual((settlement.payload.refunds as Array<Record<string, unknown>>).map((p) => p.id), ["live"], "only LIVE refunds");
+    const returns = await invokeJson(adminOpsExtraHandler, "admin-ops-extra?view=returns", {}, auth, "GET");
+    assertEqual(returns.response.status, 200, "returns view");
+    assertEqual((returns.payload.cancelableOrders as Array<Record<string, unknown>>).map((o) => o.id), ["live"], "only matching orders offered");
+  }, LIVE_RUNTIME);
+});
+
+Deno.test("webhook rejects environment mismatch before provider GET or webhook mutation", async () => {
+  let providerCalls = 0;
+  let mutationCalls = 0;
+  const responder = async (request: Request) => {
+    const name = supabaseRpcName(request);
+    if (name === "consume_edge_rate_limit_v1") return jsonResult({ allowed: true, retryAfter: 0 });
+    if (name === "assert_order_payment_environment_v1") {
+      const args = await requestJson(request);
+      assertEqual(args.p_key_environment, "LIVE", "assert uses server LIVE key");
+      return jsonResult({ code: "RBENV", message: "environment mismatch" }, 400);
+    }
+    if (name) mutationCalls++;
+    else providerCalls++;
+    throw new Error("Unexpected provider or mutation");
+  };
+  await withEdgeMocks(responder, async () => {
+    const event = await invokeJson(paymentWebhookHandler, "payment-webhook", {
+      eventType: "PAYMENT_STATUS_CHANGED",
+      data: { paymentKey: "fixture-payment-key", orderId: "RB-TEST-1", totalAmount: 10000, status: "DONE" },
+    });
+    assertEqual(event.response.status, 409, "mismatched order rejected");
+    assertEqual(providerCalls, 0, "no provider GET");
+    assertEqual(mutationCalls, 0, "no webhook claim/apply");
+  }, LIVE_RUNTIME);
+});
+
+Deno.test("key-only webhook without local linkage retries without provider or database mutation", async () => {
+  let unexpected = 0;
+  const responder = async (request: Request) => {
+    if (supabaseRpcName(request) === "consume_edge_rate_limit_v1") return jsonResult({ allowed: true, retryAfter: 0 });
+    const url = new URL(request.url);
+    if (url.hostname === "supabase.test" && url.pathname === "/rest/v1/payments") return jsonResult([]);
+    unexpected++;
+    throw new Error("Unexpected provider or mutation");
+  };
+  await withEdgeMocks(responder, async () => {
+    const event = await invokeJson(paymentWebhookHandler, "payment-webhook", {
+      eventType: "PAYMENT_STATUS_CHANGED", data: { paymentKey: "fixture-payment-key" },
+    });
+    assertEqual(event.response.status, 503, "unlinked event remains retryable");
+    assertEqual(unexpected, 0, "no provider or mutation");
   }, LIVE_RUNTIME);
 });
