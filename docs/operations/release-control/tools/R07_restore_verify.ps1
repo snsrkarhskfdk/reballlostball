@@ -19,6 +19,19 @@ $ErrorActionPreference = 'Stop'
 foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE') {
   if (Test-Path "Env:$name") { throw "Open a fresh PowerShell without $name" }
 }
+# Keep both standalone R07 scripts usable without the Get-FileHash module.
+# Stream archives so the dump size never determines memory use.
+function Get-R07ArchiveHash {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally { $stream.Dispose() }
+  } finally { $sha.Dispose() }
+}
+
 function Assert-PrivateEfs([string]$Path) {
   $item = Get-Item -LiteralPath $Path -Force
   if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -41,7 +54,7 @@ Assert-PrivateEfs $Dump
 Assert-PrivateEfs $receiptA
 $a = Get-Content -LiteralPath $receiptA -Raw | ConvertFrom-Json
 if ($a.step -ne 'R07-A export' -or $a.sha256 -notmatch '^[a-f0-9]{64}$' -or
-    (Get-FileHash -LiteralPath $Dump -Algorithm SHA256).Hash.ToLower() -ne $a.sha256) { throw 'Step A receipt or hash invalid' }
+    (Get-R07ArchiveHash -Path $Dump) -ne $a.sha256) { throw 'Step A receipt or hash invalid' }
 $tables = @('public.orders','public.payments','public.profiles','auth.users','public.product_variants')
 function Assert-Counts($Counts) {
   foreach ($t in $tables) {

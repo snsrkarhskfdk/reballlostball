@@ -1,16 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Never invoke or dot-source the export script. Parse it and run just the
-// offline CA validator against ephemeral, self-signed test certificates.
+// Never invoke or dot-source either script. Extract only the offline CA and
+// archive digest functions, and verify both against independent Node hashes.
 const exporter = fileURLToPath(new URL(
   "../../docs/operations/release-control/tools/R07_backup_export.ps1", import.meta.url
 ));
+const restorer = fileURLToPath(new URL(
+  "../../docs/operations/release-control/tools/R07_restore_verify.ps1", import.meta.url
+));
+const digest = (data) => createHash("sha256").update(data).digest("hex");
 const windows = process.platform === "win32";
 const executable = windows ? "powershell.exe" : "pwsh";
 const available = windows || spawnSync(executable, ["-Version"], { timeout: 5000 }).status === 0;
@@ -21,16 +26,25 @@ test("R07 validates synthetic CA bundles before any credential or DB operation",
   const folder = mkdtempSync(join(tmpdir(), "reball-ca-"));
   const code = String.raw`
 $ErrorActionPreference = 'Stop'
-$errors = $null
-$tokens = $null
-$scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($env:RB_EXPORT_SOURCE, [ref]$tokens, [ref]$errors)
-if ($errors.Count) { throw $errors[0] }
-$defs = @($scriptAst.FindAll({
-  param($node)
-  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-R07CaFileHash'
-}, $false))
-if ($defs.Count -ne 1) { throw 'Expected exactly one offline CA validator' }
-$validator = $defs[0].Body.GetScriptBlock()
+function Read-OfflineFunction([string]$Source, [string]$FunctionName) {
+  $errors = $null
+  $tokens = $null
+  $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+  if ($errors.Count) { throw $errors[0] }
+  $defs = @($scriptAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
+  }, $false))
+  if ($defs.Count -ne 1) { throw "Expected one $FunctionName" }
+  return $defs[0].Body.GetScriptBlock()
+}
+$archive = Join-Path $env:RB_CA_TEST_DIR 'sample.bin'
+foreach ($source in @($env:RB_EXPORT_SOURCE, $env:RB_RESTORE_SOURCE)) {
+  $hashArchive = Read-OfflineFunction $source 'Get-R07ArchiveHash'
+  if ((& $hashArchive -Path $archive) -cne $env:RB_TEST_SHA) { throw 'Unexpected archive digest' }
+}
+[IO.File]::Delete($archive)
+$validator = Read-OfflineFunction $env:RB_EXPORT_SOURCE 'Get-R07CaFileHash'
 $file = Join-Path $env:RB_CA_TEST_DIR 'test.pem'
 # The legacy CSP returned by RSA.Create() on Windows PowerShell may reject SHA-256.
 $key = if ($env:OS -eq 'Windows_NT') {
@@ -57,12 +71,15 @@ try {
   $expired = Make-Pem $true $true 'KeyCertSign'
   $badUsage = Make-Pem $true $false 'DigitalSignature'
   $nl = [Environment]::NewLine
+  $index = 0
   foreach ($valid in @($ca, ($ca + $nl + $other + $nl))) {
     [IO.File]::WriteAllText($file, $valid, [Text.Encoding]::ASCII)
     $lock = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
-      $expected = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-      if ((& $validator -Path $file) -cne $expected) { throw 'Unexpected CA digest' }
+      $result = & $validator -Path $file
+      [IO.File]::Copy($file, "$file.$index")
+      [Console]::WriteLine("CA_$index=$result")
+      $index++
     } finally { $lock.Dispose() }
   }
   $badDer = @('-----BEGIN CERTIFICATE-----','AQID','-----END CERTIFICATE-----') -join $nl
@@ -81,13 +98,22 @@ try {
 } finally { $key.Dispose() }
 `;
   try {
+    const sample = Buffer.from(Array.from({ length: 16387 }, (_, index) => index & 255));
+    writeFileSync(join(folder, "sample.bin"), sample);
     const check = spawnSync(executable, [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64"),
     ], {
-      env: { ...process.env, RB_EXPORT_SOURCE: exporter, RB_CA_TEST_DIR: folder },
+      env: {
+        ...process.env, RB_EXPORT_SOURCE: exporter, RB_RESTORE_SOURCE: restorer,
+        RB_CA_TEST_DIR: folder, RB_TEST_SHA: digest(sample),
+      },
       encoding: "utf8", timeout: 45000,
     });
     assert.equal(check.status, 0, check.error?.message || check.stderr);
+    for (const index of [0, 1]) {
+      const expected = digest(readFileSync(join(folder, "test.pem." + index)));
+      assert.ok(check.stdout.split(/\r?\n/).includes("CA_" + index + "=" + expected));
+    }
     assert.match(check.stdout, /R07_CA_CHECKS_OK/);
   } finally {
     rmSync(folder, { recursive: true, force: true });

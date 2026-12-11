@@ -32,7 +32,8 @@ foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE',
 # establishes provenance. libpq verify-full checks the server chain and hostname.
 function Get-R07CaFileHash {
   param([Parameter(Mandatory = $true)][string]$Path)
-  $pem = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
+  $bytes = [IO.File]::ReadAllBytes($Path)
+  $pem = [Text.Encoding]::ASCII.GetString($bytes)
   $pattern = '(?m)^-----BEGIN CERTIFICATE-----[ \t]*\r?\n([a-zA-Z0-9+/=\r\n \t]+)\r?\n-----END CERTIFICATE-----[ \t]*\r?$'
   $blocks = [regex]::Matches($pem, $pattern)
   if ($blocks.Count -eq 0 -or -not [string]::IsNullOrWhiteSpace([regex]::Replace($pem, $pattern, ''))) {
@@ -54,7 +55,24 @@ function Get-R07CaFileHash {
       }
     } finally { $cert.Dispose() }
   }
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  # Record the exact bytes parsed above, including the original line endings.
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+  } finally { $sha.Dispose() }
+}
+
+# Keep both standalone R07 scripts usable without the Get-FileHash module.
+# Stream archives so the dump size never determines memory use.
+function Get-R07ArchiveHash {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally { $stream.Dispose() }
+  } finally { $sha.Dispose() }
 }
 
 function Assert-PrivateEfs([string]$Path) {
@@ -153,7 +171,7 @@ if ($LASTEXITCODE -ne 0 -or $entries -lt 5) { throw 'Archive TOC verification fa
   started_utc = $started; finished_utc = $finished
   server_version = "$serverVersion".Trim(); pg_dump = "$ver".Trim()
   file = (Split-Path $dump -Leaf); bytes = (Get-Item $dump).Length
-  sha256 = (Get-FileHash $dump -Algorithm SHA256).Hash.ToLower()
+  sha256 = (Get-R07ArchiveHash -Path $dump)
   table_data_entries = $entries
   exact_counts = $counts
   count_scope = 'Before dump, separate snapshot. Investigate concurrent changes on mismatch.'

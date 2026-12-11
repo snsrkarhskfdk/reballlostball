@@ -24,7 +24,8 @@ test("R07 validates private EFS and excludes inherited libpq target overrides", 
 });
 
 test("R07 rejects incomplete evidence and a wrong or active target before restoring", () => {
-  assert.match(restore, /Assert-PrivateEfs \$Dump[\s\S]*Get-FileHash[\s\S]*Assert-Counts \$a.exact_counts/);
+  assert.match(exporter, /sha256 = \(Get-R07ArchiveHash -Path \$dump\)/);
+  assert.match(restore, /Assert-PrivateEfs \$Dump[\s\S]*\(Get-R07ArchiveHash -Path \$Dump\) -ne \$a.sha256[\s\S]*Assert-Counts \$a.exact_counts/);
   assert.match(restore, /show data_directory[\s\S]*Wrong cluster[\s\S]*pg_available_extensions[\s\S]*& \$pgRestore -h 127\.0\.0\.1/);
   assert.match(restore, /Assert-Counts \$restored/);
   assert.doesNotMatch(restore, /--no-privileges|--no-acl|restore_error_sample|\.supabase\.com/);
