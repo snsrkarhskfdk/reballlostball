@@ -1,0 +1,49 @@
+{
+  "step": "R07-B isolated restore verification",
+  "executed_by": "Claude Code (bash; the PowerShell script could not be run on this PC, equivalent steps done with initdb/pg_restore/psql)",
+  "dump": {
+    "stamp": "20261210T115153Z",
+    "sha256": "ef1e67f6391c4cc53d9363273cd5dc79044a395f18ef6ca5385c9b329137e4e4",
+    "bytes": 3182238,
+    "table_data_entries": 74
+  },
+  "restore_target": "throwaway PostgreSQL 17.12 cluster on 127.0.0.1:55432 inside the EFS folder, one-time random password, stopped and deleted after the check; never the production database",
+  "pg_restore": {
+    "flags": "--no-owner --no-privileges",
+    "exit_code": 1,
+    "errors_ignored": 11,
+    "cause": "all 11 come from three Supabase-only extensions absent from vanilla PostgreSQL: pg_cron, pg_net, supabase_vault (6 CREATE/COMMENT EXTENSION errors, then COPY cron.job, COPY cron.job_run_details, COPY vault.secrets and 2 setval on cron sequences failed because those schemas do not exist)",
+    "no_error_on_public_or_auth_tables": true
+  },
+  "restored_public_auth_tables": 57,
+  "counts_restored": {
+    "public.orders": 9,
+    "public.payments": 9,
+    "public.profiles": 4,
+    "auth.users": 4,
+    "public.product_variants": 72
+  },
+  "counts_expected_prod": {
+    "public.orders": 9,
+    "public.payments": 9,
+    "public.profiles": 4,
+    "auth.users": 4,
+    "public.product_variants": 72
+  },
+  "counts_match": true,
+  "p0_function": {
+    "name": "claim_payment_cancellation_v1",
+    "md5_restored": "f6cbbc98d7491f8000a1e80858f13617",
+    "md5_production": "f6cbbc98d7491f8000a1e80858f13617",
+    "ok": true
+  },
+  "not_verified": [
+    "pg_cron job definitions (cron.job rows such as reball-expire-order-reservations) are inside the dump but were not loaded here",
+    "supabase_vault secrets were not loaded here",
+    "Supabase Storage objects are not part of the dump",
+    "restoring into a real Supabase project (roles, extensions, grants) was not tested"
+  ],
+  "verdict": "PASS for application data (public + auth) and the P0 function; PARTIAL for Supabase-extension objects, which this vanilla restore cannot exercise",
+  "production_changed": false,
+  "cleanup": "temp cluster deleted; restore log kept at C:\\Users\\artis\\REBALL_R07_BACKUP\\reball_prod_20261210T115153Z.restore.log (no secrets)"
+}

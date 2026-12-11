@@ -32,10 +32,77 @@ export function normalizeRefundReceiveAccount(value: unknown): RefundReceiveAcco
 
 export type ProviderPayment = Record<string, unknown>;
 
+// A cloned host with a copied credential pair must not inherit the source
+// project's commerce authority. The platform supplies SUPABASE_URL, not callers.
+export function assertPaymentProject(): void {
+  const url = (Deno.env.get("SUPABASE_URL") || "").replace(/\/$/, "");
+  const test = isExplicitNonProductionRuntime();
+  const expected = test ? "aohziyemqxfhpbbqpicx" : "qbftalhhyfcndanrcwpy";
+  if (url === `https://${expected}.supabase.co`) return;
+  // Offline unit helpers have no host or a reserved .test fake with fetch stubbed.
+  // A deployed isolate always has platform metadata; no local exception applies.
+  if (!Deno.env.get("SB_REGION") && !Deno.env.get("DENO_DEPLOYMENT_ID")) {
+    if (!url || /^https:\/\/[a-z0-9.-]+\.test$/.test(url)) return;
+    if (test && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|kong)(?::[0-9]+)?$/.test(url)) return;
+  }
+  throw new HttpError(403, "PAYMENT_PROJECT_MISMATCH", "결제 환경과 프로젝트 설정이 일치하지 않습니다.");
+}
+
+// The Edge-returned key takes precedence over the HTML key at checkout.
+// Enforce the runtime boundary on that actual value, before loading the SDK.
+export function tossClientKey(): string {
+  assertPaymentProject();
+  const key = (Deno.env.get("TOSS_PAYMENTS_CLIENT_KEY") || "").trim();
+  const valid = isExplicitNonProductionRuntime()
+    ? /^test_(?:g?ck)_/.test(key)
+    : /^live_(?:g?ck)_/.test(key);
+  if (!valid) throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  return key;
+}
+
 export function assertMockPaymentProviderAllowed(): void {
+  assertPaymentProject();
   if (!isExplicitNonProductionRuntime()) {
     throw new HttpError(503, "MOCK_PROVIDER_DISABLED", "Mock payments are disabled outside explicit non-production runtimes");
   }
+}
+
+export type PaymentEnvironment = "TEST" | "LIVE";
+
+// The same credential boundary is used by classification and provider construction.
+// Explicit non-production runtimes must never contact Toss with LIVE credentials.
+function configuredTossSecret(): string {
+  assertPaymentProject();
+  const key = Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "";
+  const valid = isExplicitNonProductionRuntime()
+    ? /^test_(?:g?sk)_/.test(key)
+    : /^live_(?:g?sk)_/.test(key);
+  if (!valid) throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  return key;
+}
+
+// Server-side only: derived from the validated runtime and configured secret, never a request.
+export function paymentKeyEnvironment(): PaymentEnvironment {
+  const provider = cleanString(Deno.env.get("PAYMENT_PROVIDER") || "toss_payments", 40).toLowerCase();
+  if (provider === "mock") {
+    assertMockPaymentProviderAllowed();
+    return "TEST";
+  }
+  if (provider !== "toss_payments") throw new HttpError(503, "PAYMENT_CONFIG_MISSING", "결제 설정을 확인할 수 없습니다.");
+  configuredTossSecret();
+  return isExplicitNonProductionRuntime() ? "TEST" : "LIVE";
+}
+
+// For read-only admin views: an unconfigured key must not break the console.
+export function paymentKeyEnvironmentOrNull(): PaymentEnvironment | null {
+  try { return paymentKeyEnvironment(); } catch { return null; }
+}
+
+// Exact runtime match: test runtimes see TEST only; production/default see LIVE only.
+// UNKNOWN is never eligible for shipping.
+export function shippablePaymentEnvironments(): PaymentEnvironment[] {
+  assertPaymentProject();
+  return isExplicitNonProductionRuntime() ? ["TEST"] : ["LIVE"];
 }
 
 export interface PaymentProvider {
@@ -98,7 +165,7 @@ class TossPaymentsProvider implements PaymentProvider {
 
   constructor() {
     this.baseUrl = (Deno.env.get("TOSS_PAYMENTS_API_URL") || "https://api.tosspayments.com").replace(/\/$/, "");
-    this.authorization = tossAuthorizationHeader(Deno.env.get("TOSS_SECRET_KEY") || Deno.env.get("TOSS_PAYMENTS_SECRET_KEY") || "");
+    this.authorization = tossAuthorizationHeader(configuredTossSecret());
   }
 
   private headers(idempotencyKey?: string): Headers {
@@ -176,6 +243,7 @@ class MockPaymentProvider implements PaymentProvider {
     return {
       paymentKey: input.paymentKey,
       status: "CANCELED",
+      totalAmount: input.cancelAmount,
       cancels: [{ cancelAmount: input.cancelAmount || 0, cancelReason: input.cancelReason }],
     };
   }
@@ -208,7 +276,10 @@ export function normalizedProviderResult(payment: ProviderPayment): {
   const virtual = payment.virtualAccount && typeof payment.virtualAccount === "object"
     ? payment.virtualAccount as Record<string, unknown> : {};
   const totalAmount = Number(payment.totalAmount ?? payment.amount);
-  const balanceAmount = Number(payment.balanceAmount);
+  const status = providerStatus(payment.status);
+  // Only an actual numeric zero proves a zero remaining balance. Coercing
+  // null, false or an empty string to zero can falsely settle a full refund.
+  const balanceAmount = typeof payment.balanceAmount === "number" ? payment.balanceAmount : NaN;
   const cancels = Array.isArray(payment.cancels) ? payment.cancels : [];
   const cancellationSum = cancels.reduce((sum, entry) => {
     const row = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
@@ -218,8 +289,26 @@ export function normalizedProviderResult(payment: ProviderPayment): {
   const balanceDerived = Number.isSafeInteger(totalAmount) && Number.isSafeInteger(balanceAmount)
     ? Math.max(0, totalAmount - balanceAmount)
     : 0;
+  if (status === "CANCELED" || status === "PARTIAL_CANCELED") {
+    const invalidBalance = payment.balanceAmount !== undefined &&
+      (!Number.isSafeInteger(balanceAmount) || balanceAmount < 0 || balanceAmount > totalAmount);
+    const invalidLedger = (payment.cancels != null && !Array.isArray(payment.cancels)) || cancels.some(entry =>
+      !Number.isSafeInteger(entry?.cancelAmount) || entry.cancelAmount <= 0
+      || (entry.cancelStatus != null && entry.cancelStatus !== "DONE"));
+    const inconsistent = cancels.length > 0 && Number.isSafeInteger(balanceAmount)
+      && cancellationSum !== balanceDerived;
+    // Never take the larger of contradictory ledger and balance evidence.
+    // Preserve uncertainty for the caller's retry or manual-review path.
+    const cumulative = cancels.length ? cancellationSum : balanceDerived;
+    const invalidStatus = !Number.isSafeInteger(totalAmount) || totalAmount <= 0
+      || !Number.isSafeInteger(cumulative) || cumulative <= 0
+      || (status === "CANCELED" ? cumulative !== totalAmount : cumulative >= totalAmount);
+    if (invalidBalance || invalidLedger || inconsistent || invalidStatus) {
+      throw new ProviderError(502, "CANCEL_LEDGER_MISMATCH", "Cancellation ledger requires verification", false);
+    }
+  }
   return {
-    status: providerStatus(payment.status),
+    status,
     paymentKey: cleanString(payment.paymentKey, 200),
     orderId: cleanString(payment.orderId, 64),
     amount: Number(payment.totalAmount ?? payment.balanceAmount ?? payment.amount),

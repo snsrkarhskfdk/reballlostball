@@ -26,6 +26,7 @@ import {
 import {
   createIdempotencyKey,
   createOrderRequest,
+  publishOrderResponse,
   lookupGuestOrderRequest,
   normalizeServerOrder,
   orderLinePayload,
@@ -36,8 +37,8 @@ import {
   hasAdminRole,
   requireAdminTab,
 } from "./src/frontend/auth/admin-permissions.mjs";
-import { captchaTokenFromForm, mountCaptchaWidgets } from "./src/frontend/auth/captcha-client.mjs";
-import { confirmTossPayment, prepareTossPayment, requestTossPayment } from "./src/frontend/payments/toss-client.mjs";
+import { captchaTokenFromForm, mountCaptchaWidgets, resetCaptchaControl } from "./src/frontend/auth/captcha-client.mjs";
+import { confirmTossPayment, pendingTossConfirmation, prepareTossPayment, rememberTerminalPaymentFailure, requestTossPayment, terminalConfirmationFailure, terminalPaymentFailureRecorded } from "./src/frontend/payments/toss-client.mjs";
 import { normalizeCatalogSlug, sanitizeAssetReference } from "./src/frontend/core/url-safety.mjs";
 import { parseRoute, paymentReturnKind, paymentReturnParams, replacePaymentReturnUrl } from "./src/frontend/core/router.mjs";
 import { createAppState } from "./src/frontend/core/state.mjs";
@@ -105,7 +106,6 @@ const metaConfig = (name) => document.querySelector(`meta[name="${name}"]`)?.con
 const SUPABASE_URL = metaConfig("reball-supabase-url").replace(/\/$/, "");
 const SUPABASE_KEY = metaConfig("reball-supabase-publishable-key");
 const supabaseConfigured = /^https?:\/\//i.test(SUPABASE_URL) && Boolean(SUPABASE_KEY);
-const SUPABASE_SDK_TIMEOUT_MS = 2_500;
 const ADMIN_MEMBERS_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/admin-members`;
 const SIGNUP_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/signup-with-login-id`;
 const AUTH_ASSIST_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/auth-assist`;
@@ -149,17 +149,10 @@ let supabase = createUnavailableSupabaseClient();
 
 async function configureSupabaseClient() {
   if (!supabaseConfigured) return;
-  let timeout;
   try {
-    const sdk = await Promise.race([
-      import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.2/+esm"),
-      new Promise((_, reject) => {
-        timeout = globalThis.setTimeout(
-          () => reject(new Error("Supabase SDK load timeout")),
-          SUPABASE_SDK_TIMEOUT_MS
-        );
-      }),
-    ]);
+    // Rendering already runs before this asynchronous boot. A slow CDN must not
+    // permanently discard a successfully loaded client and disable real stock.
+    const sdk = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.2/+esm");
     if (typeof sdk?.createClient !== "function") return;
     supabase = sdk.createClient(SUPABASE_URL, SUPABASE_KEY, {
       auth: {
@@ -171,8 +164,6 @@ async function configureSupabaseClient() {
     });
   } catch {
     // The static catalog remains usable and account/commerce actions fail closed.
-  } finally {
-    if (timeout) globalThis.clearTimeout(timeout);
   }
 }
 
@@ -597,6 +588,7 @@ async function signUpWithLoginId(payload) {
       apikey: SUPABASE_KEY,
     },
     body: JSON.stringify(payload),
+    ...(payload.mode === "resend" ? { signal: AbortSignal.timeout(15_000) } : {}),
   });
 
   const result = await response.json().catch(() => ({}));
@@ -738,10 +730,20 @@ async function ensureProfileRecord(user, profileOverrides = null) {
 async function loadAccountData(user, options = {}) {
   const { silent = false } = options;
   state.accountLoading = true;
+  // Only the newest load may publish. Anything older is a snapshot of a state the
+  // customer has already left -- a previous account, or a moment before a payment
+  // was confirmed -- and applying it shows them someone else's data or reverts
+  // their own. emptyAuthData() bumps this too, so a sign-out cancels a load in flight.
+  state.accountLoadSeq = (state.accountLoadSeq || 0) + 1;
+  const accountLoadTicket = state.accountLoadSeq;
   if (!silent && parseRoute() === "/mypage") renderMypage();
 
   try {
     const profile = await ensureProfileRecord(user);
+    // Captured where the queries are actually dispatched. Capturing it before the
+    // profile await meant a confirmation during that await discarded a snapshot the
+    // order queries had not even started yet.
+    const orderEpochAtQueryStart = state.orderEpoch || 0;
     const [addressesResult, ordersResult, orderItemsResult] = await Promise.all([
       supabase
         .from("addresses")
@@ -768,14 +770,51 @@ async function loadAccountData(user, options = {}) {
       itemsByOrderId.set(item.order_id, group);
     }
 
+    // A newer load started, or the session was cleared, while this one was in flight.
+    if (accountLoadTicket !== state.accountLoadSeq) return;
+    // Defence in depth: never publish one customer's account data under another's session.
+    const currentUserId = state.authUser?.id;
+    if (currentUserId && currentUserId !== user.id) return;
+
     state.viewer = buildViewer(user, profile);
     state.addresses = (addressesResult.data ?? []).map(mapAddressRecord);
-    state.orders = (ordersResult.data ?? []).map((order) => mapOrderRecord(order, itemsByOrderId.get(order.id) ?? []));
+    // An authoritative single-order write landed while this query was in flight, so
+    // this snapshot predates it. Applying it would revert a confirmed payment.
+    if ((state.orderEpoch || 0) === orderEpochAtQueryStart) {
+      state.orders = (ordersResult.data ?? []).map((order) => mapOrderRecord(order, itemsByOrderId.get(order.id) ?? []));
+    }
     state.paymentMethods = [];
   } finally {
     state.accountLoading = false;
   }
 }
+
+// A server response that authoritatively describes one order. Bump the epoch so a
+// bulk account refresh whose query started earlier cannot land afterwards and
+// overwrite it with pre-confirmation data -- which showed a paid order as unpaid.
+function commitServerOrder(order) {
+  state.orders = [order, ...state.orders.filter((item) => item.id !== order.id)];
+  state.orderEpoch = (state.orderEpoch || 0) + 1;
+}
+
+// Runtime modules (cancellation, recovery) act on the server directly and cannot
+// reach this module's state. Registered once, at module scope, so re-renders do not
+// stack duplicate listeners.
+document.addEventListener("reball:order-owner", (event) => {
+  if (typeof event.detail?.capture !== "function") return;
+  event.detail.capture(Object.freeze({
+    userId: state.authUser?.id ?? null,
+    epoch: state.authEpoch || 0,
+  }));
+});
+
+document.addEventListener("reball:order-updated", (event) => {
+  const owner = event.detail?.owner;
+  if (!owner || owner.userId !== (state.authUser?.id ?? null)
+    || owner.epoch !== (state.authEpoch || 0)) return;
+  const order = normalizeServerOrder(event.detail?.order);
+  if (order) commitServerOrder(order);
+});
 
 async function syncSessionState(session, options = {}) {
   const { silent = false } = options;
@@ -785,8 +824,12 @@ async function syncSessionState(session, options = {}) {
     return;
   }
 
+  if (state.authUser?.id !== session.user.id) emptyAuthData();
   state.authSession = session;
   state.authUser = session.user;
+  // Payment-return routes may retain their DOM while account data loads.
+  // Notify runtime controls only after both pieces of the new identity are bound.
+  globalThis.document?.dispatchEvent?.(new CustomEvent("reball:order-owner-changed"));
   await loadAccountData(session.user, { silent });
   await loadCurrentAuthRoles({ force: true });
 }
@@ -804,11 +847,13 @@ async function initializeAuth() {
     showToast(normalizeAuthError(error, "로그인 상태를 확인하지 못했습니다."));
   } finally {
     state.authReady = true;
-    if (await handleAuthCallbackHash()) return;
-    if (await handlePaymentReturn()) return;
-    renderRoute();
   }
 
+  // Register the auth listener BEFORE the routing calls below. A `return` inside
+  // `finally` exits this function, so registering afterwards meant a payment-return
+  // load never got a listener at all. Nothing else assigns state.authSession /
+  // state.authUser, so an in-SPA re-login from the payment recovery screen left the
+  // customer logged out until a full page reload.
   supabase.auth.onAuthStateChange((event, session) => {
     Promise.resolve()
       .then(async () => {
@@ -823,8 +868,10 @@ async function initializeAuth() {
         }
 
         if (session?.user) {
+          if (state.authUser?.id !== session.user.id) emptyAuthData();
           state.authSession = session;
           state.authUser = session.user;
+          globalThis.document?.dispatchEvent?.(new CustomEvent("reball:order-owner-changed"));
           if (event !== "TOKEN_REFRESHED") await loadAccountData(session.user, { silent: true });
           else if (!state.viewer) state.viewer = buildViewer(session.user);
           if (event !== "TOKEN_REFRESHED" || !state.authRolesLoaded) {
@@ -844,16 +891,49 @@ async function initializeAuth() {
           if (parseRoute().startsWith("/admin")) {
             state.adminMembersLoaded = false;
           }
+          // The payment return controller owns this screen and holds context the
+          // generic route branch does not have. supabase-js delivers INITIAL_SESSION
+          // to every new subscriber, so without this guard a logged-in member's
+          // payment return could be repainted mid-flow with a generic surface.
+          if (paymentReturnKind()) return;
           renderRoute();
         }
       })
       .catch((error) => showToast(normalizeAuthError(error)));
   });
+
+  if (await handleAuthCallbackHash()) return;
+  if (await handlePaymentReturn()) return;
+  renderRoute();
 }
 
 async function handleAuthFormSubmit(form) {
   const mode = form.dataset.authMode;
   const formData = new FormData(form);
+  if (mode === "signup-resend") {
+    if (state.authBusy) return;
+    const email = stringOrEmpty(formData.get("email")).trim().toLowerCase();
+    if (!isEmailLike(email)) {
+      showToast("가입 이메일을 입력하세요.");
+      return;
+    }
+    const resultNode = form.querySelector("[data-signup-resend-result]");
+    setFormBusy(form, true);
+    try {
+      const captchaToken = captchaTokenFromForm(form);
+      const result = await signUpWithLoginId({ mode: "resend", email, captchaToken });
+      if (resultNode) resultNode.textContent = result.message || "요청이 접수되었습니다. 메일이 보이지 않으면 잠시 후 다시 시도해 주세요.";
+    } catch (error) {
+      if (resultNode) resultNode.textContent = normalizeAuthError(error);
+    } finally {
+      try {
+        if (form.isConnected) await resetCaptchaControl(form.querySelector("[data-captcha-control]"));
+      } finally {
+        setFormBusy(form, false);
+      }
+    }
+    return;
+  }
   const identifier = stringOrEmpty(formData.get("identifier") ?? formData.get("loginId") ?? formData.get("email")).trim();
   const password = stringOrEmpty(formData.get("password"));
 
@@ -930,7 +1010,7 @@ async function handleAuthFormSubmit(form) {
       setPendingSignupEmail(email);
       setPendingSignupLoginId(loginId);
       rememberSignupLoginId(loginId);
-      showToast("확인 메일을 보냈습니다. 이메일 인증 후 로그인해 주세요.");
+      showToast("가입 요청이 접수되었습니다. 이메일 인증 후 로그인해 주세요.");
       routeTo("/signup/complete");
 
       return;
@@ -1053,9 +1133,9 @@ async function handlePasswordResetFormSubmit(form) {
   }
 }
 
-async function handleLogout(redirect = "/") {
+async function handleLogout(redirect = "/", options = {}) {
   try {
-    await supabase.auth.signOut();
+    await supabase.auth.signOut(options);
     emptyAuthData();
     showToast("로그아웃되었습니다.");
     routeTo(redirect);
@@ -1066,14 +1146,18 @@ async function handleLogout(redirect = "/") {
 
 async function loadCurrentAuthRoles(options = {}) {
   const { force = false } = options;
-  if (!state.authUser?.id) {
+  const actingUserId = state.authUser?.id;
+  if (!actingUserId) {
     state.authRoles = [];
     state.authRolesLoaded = true;
     return [];
   }
   if (state.authRolesLoaded && !force) return state.authRoles;
 
-  const { data, error } = await supabase.from("user_roles").select("role").eq("user_id", state.authUser.id);
+  state.authRolesLoadSeq = (state.authRolesLoadSeq || 0) + 1;
+  const rolesLoadTicket = state.authRolesLoadSeq;
+  const { data, error } = await supabase.from("user_roles").select("role").eq("user_id", actingUserId);
+  if (rolesLoadTicket !== state.authRolesLoadSeq || state.authUser?.id !== actingUserId) return [];
   if (error) throw error;
 
   state.authRoles = [...new Set((data || []).map((row) => stringOrEmpty(row.role).trim()).filter(Boolean))];
@@ -1158,7 +1242,8 @@ async function loadAdminMembers(options = {}) {
 }
 
 async function handleProfileSave(form) {
-  if (!state.authUser) {
+  const actingUser = state.authUser;
+  if (!actingUser) {
     showToast("로그인 상태를 다시 확인해 주세요.");
     routeTo("/login");
     return;
@@ -1169,7 +1254,7 @@ async function handleProfileSave(form) {
     name: stringOrEmpty(formData.get("name")).trim(),
     phone: stringOrEmpty(formData.get("phone")).trim(),
     telephone: stringOrEmpty(formData.get("telephone")).trim(),
-    email: stringOrEmpty(formData.get("email")).trim() || stringOrEmpty(state.authUser.email),
+    email: stringOrEmpty(formData.get("email")).trim() || stringOrEmpty(actingUser.email),
     marketing_sms: boolFromYesNo(formData.get("smsOptIn")),
     marketing_email: boolFromYesNo(formData.get("emailOptIn")),
     birth_date: stringOrEmpty(formData.get("birthday")).trim(),
@@ -1179,11 +1264,13 @@ async function handleProfileSave(form) {
   };
 
   try {
-    const profile = await ensureProfileRecord(state.authUser, payload);
-    state.viewer = buildViewer(state.authUser, profile);
+    const profile = await ensureProfileRecord(actingUser, payload);
+    if (state.authUser?.id !== actingUser.id) return;
+    state.viewer = buildViewer(actingUser, profile);
     showToast("회원 정보가 수정되었습니다.");
     renderMypage();
   } catch (error) {
+    if (state.authUser?.id !== actingUser.id) return;
     showToast(normalizeAuthError(error, "회원 정보를 저장하지 못했습니다."));
   }
 }
@@ -1338,6 +1425,14 @@ function normalizeAuthError(error, fallback = "요청을 처리하지 못했습�
 }
 
 function emptyAuthData() {
+  state.authEpoch = (state.authEpoch || 0) + 1;
+  // Invalidate any account load in flight so it cannot repopulate after sign-out.
+  state.accountLoadSeq = (state.accountLoadSeq || 0) + 1;
+  state.authRolesLoadSeq = (state.authRolesLoadSeq || 0) + 1;
+  state.orderCreateSeq = (state.orderCreateSeq || 0) + 1;
+  state.checkoutBusy = false;
+  state.checkoutIdempotencyKey = "";
+  state.paymentRequestState = "idle";
   state.viewer = null;
   state.authSession = null;
   state.authUser = null;
@@ -1427,12 +1522,23 @@ function mapOrderRecord(row, items = []) {
 }
 
 function routeTo(route) {
+  const previousRoute = state.route;
   state.menuOpen = false;
   location.hash = route;
   if (parseRoute() === route) {
     renderRoute();
-    window.requestAnimationFrame(flushPendingScroll);
+    window.requestAnimationFrame(() => completeRouteNavigation(previousRoute, route));
   }
+}
+
+function completeRouteNavigation(previousRoute, nextRoute) {
+  if (state.route !== nextRoute) return;
+  // Reset only navigation, never option changes, catalog hydration or form edits.
+  // Home section links keep their deliberate anchor target.
+  if (previousRoute !== nextRoute && !(nextRoute === "/" && state.pendingScrollTarget)) {
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  }
+  flushPendingScroll();
 }
 
 function flushPendingScroll() {
@@ -1597,8 +1703,8 @@ function mapSupabaseProductToCatalogProduct(row) {
     brandName: stringOrEmpty(row.brands?.name).trim() || template.brandName || brandLabel(brandSlug),
     slug: safeProductSlug,
     name: stringOrEmpty(row.name).trim() || template.name,
-    line: stringOrEmpty(row.subtitle).trim() || template.line,
-    copy: stringOrEmpty(row.summary).trim() || template.copy || `${stringOrEmpty(row.subtitle).trim() || template.line} 기준으로 등록한 관리자 상품입니다.`,
+    line: stringOrEmpty(row.subtitle).trim(),
+    copy: stringOrEmpty(row.summary).trim(),
     price: Number(row.base_price_krw) || template.price,
     colors: colors.length ? colors : template.colors || ["화이트"],
     models: models.length ? models : template.models || [template.line || template.name],
@@ -2084,7 +2190,7 @@ function renderFooter() {
           </div>
         </div>
         <div class="footer-bottom">
-          <p>대표 ${businessProfile.owner} · 사업자등록번호 ${businessProfile.businessNumber} · 이메일 ${businessProfile.supportEmail}</p>
+          <p>상호 ${businessProfile.name} · 대표 ${businessProfile.owner} · 사업자등록번호 ${businessProfile.businessNumber} · 통신판매업 신고번호 ${businessProfile.mailOrderNumber}<br />사업장 ${businessProfile.address} · 고객센터 ${businessProfile.supportPhone} · 이메일 ${businessProfile.supportEmail} · 호스팅 제공 ${businessProfile.hostingProvider}</p>
           <small>Copyright(C) 2025 REBALL LOSTBALL. All rights reserved.</small>
         </div>
       </section>
@@ -2742,7 +2848,7 @@ function renderProductCard(product) {
       <div class="product-body">
         <div class="product-top"><span>${escapeHtml(product.brandName)}</span><b>로스트볼</b></div>
         <h3>${escapeHtml(product.name)}</h3>
-        <p>${escapeHtml(product.copy)}</p>
+        <p>${renderMultilineText(product.copy)}</p>
         <div class="product-price-stack" aria-label="상품 가격">
           ${metrics.orderable && metrics.compareAtPrice > metrics.price ? `<span><del>₩${money.format(metrics.compareAtPrice)}</del><b>${metrics.discountPercent}%</b></span>` : ""}
           <strong>${metrics.priced ? `₩${money.format(metrics.price)}부터` : "판매 준비중"}</strong>
@@ -2836,7 +2942,7 @@ function renderDetail(slug) {
           <div class="badge-row"><span>${orderable ? `재고 ${displayVariant.stock}세트` : "판매 준비중"}</span><b>${selection.grade || "-"}</b></div>
           <p class="buy-eyebrow">${escapeHtml(product.brandName)} / 로스트볼</p>
           <h1>${escapeHtml(product.name)}</h1>
-          <small>${escapeHtml(product.copy)}</small>
+          <small class="product-description">${renderMultilineText(product.copy)}</small>
           <div class="detail-price-block">
             <strong class="detail-price">₩${money.format(price)}</strong>
             ${orderable && displayVariant.compareAtPrice > price ? `<span><del>₩${money.format(displayVariant.compareAtPrice)}</del><b>${displayVariant.discountPercent}% 할인</b></span>` : ""}
@@ -3382,8 +3488,24 @@ function renderCheckout() {
   `);
 }
 
+function syncCheckoutSubmitState() {
+  const button = document.querySelector("[data-checkout-form] .checkout-submit-btn");
+  if (!button) return;
+  button.disabled = !state.cart.length || state.checkoutBusy;
+  button.classList.toggle("is-loading", state.checkoutBusy);
+  button.setAttribute("aria-busy", String(state.checkoutBusy));
+  const copy = button.querySelector(".checkout-submit-copy b");
+  if (copy) copy.textContent = state.checkoutBusy ? "서버에서 주문 확인 중" : "주문 접수하기";
+}
+
 async function createOrder(formData) {
   if (state.checkoutBusy) return;
+  const actingUserId = state.authUser?.id ?? null;
+  state.orderCreateSeq = (state.orderCreateSeq || 0) + 1;
+  const orderCreateTicket = state.orderCreateSeq;
+  // Session invalidation also advances this ticket, including sign-out/sign-in as the same user.
+  const ownsCheckout = () => orderCreateTicket === state.orderCreateSeq
+    && (state.authUser?.id ?? null) === actingUserId;
   const customer = checkoutCustomerFromForm(formData);
   if (!isCheckoutCustomerValid(customer)) {
     showToast("받는 사람, 휴대폰 번호, 5자리 우편번호와 기본주소를 확인해 주세요.");
@@ -3399,7 +3521,9 @@ async function createOrder(formData) {
     const items = orderLinePayload(state.cart);
     state.checkoutBusy = true;
     state.paymentRequestState = "creating_order";
-    renderCheckout();
+    // Keep the same controls and their current values. Repainting here discarded
+    // the shipping address/payment method before a failed request could retry.
+    syncCheckoutSubmitState();
     state.checkoutIdempotencyKey ||= createIdempotencyKey();
     const result = await createOrderRequest(
       {
@@ -3414,24 +3538,29 @@ async function createOrder(formData) {
         paymentMethod: String(formData.get("payment") || "card"),
       }
     );
+    if (!ownsCheckout()) return;
     const order = normalizeServerOrder(result);
     if (!order) throw new Error("서버 주문 응답에 주문번호가 없습니다.");
     order.customer = { ...order.customer, name: order.customer?.name || customer.receiverName };
-    state.orders = [order, ...state.orders.filter((item) => item.id !== order.id)];
+    commitServerOrder(order);
     if (result.lookupToken) {
       saveGuestLookupSession(globalThis.sessionStorage, { orderId: order.id, lookupToken: result.lookupToken });
     }
     state.cart = [];
     saveCartState();
     state.paymentRequestState = "payment_ready";
+    publishOrderResponse(result, order.id);
     routeTo(`/order/${order.id}`);
     await maybeRequestTossPayment(order, result);
   } catch (error) {
+    if (!ownsCheckout()) return;
     state.paymentRequestState = "error";
     showToast(normalizeAuthError(error, "주문을 생성하지 못했습니다. 장바구니는 유지됩니다."));
   } finally {
-    state.checkoutBusy = false;
-    if (parseRoute() === "/checkout") renderCheckout();
+    if (ownsCheckout()) {
+      state.checkoutBusy = false;
+      if (parseRoute() === "/checkout") syncCheckoutSubmitState();
+    }
   }
 }
 
@@ -3467,20 +3596,44 @@ async function requestTossPaymentForOrder(orderId) {
   });
 }
 
-function renderPaymentReturnStatus({ kind = "processing", orderId = "", message = "" } = {}) {
+function renderPaymentReturnStatus({ kind = "processing", orderId = "", message = "", retryable = true } = {}) {
   const isProcessing = kind === "processing";
+  const isRecovery = kind === "recovery";
+  // Callers may omit `retryable` -- the startup payment-return controller and the
+  // generic route branch both do -- so consult the persisted verdict here rather than
+  // at each call site. A reload has no error code to classify from.
+  const canRetry = retryable && !terminalPaymentFailureRecorded(orderId, globalThis.sessionStorage);
+  const pending = isRecovery && pendingTossConfirmation(orderId, globalThis.sessionStorage);
+  const title = isProcessing ? "결제 승인 결과를 확인하고 있습니다."
+    : isRecovery ? "결제 승인 결과가 아직 확정되지 않았습니다." : "결제를 완료하지 못했습니다.";
+  const description = isProcessing ? "창을 닫거나 뒤로 이동하지 말고 잠시만 기다려 주세요."
+    : message || (isRecovery ? "같은 주문의 결제 결과를 다시 확인해 주세요. 로그인이 필요한 경우 다시 로그인한 뒤 확인해 주세요."
+      : "결제 정보를 확인한 뒤 다시 시도해 주세요.");
   layout(`
     <section class="complete-page payment-return-page" aria-live="polite">
-      <div class="complete-icon">${isProcessing ? icons.lock : icons.close}</div>
-      <h1>${isProcessing ? "결제 승인 결과를 확인하고 있습니다." : "결제를 완료하지 못했습니다."}</h1>
-      <p>${escapeHtml(isProcessing ? "창을 닫거나 뒤로 이동하지 말고 잠시만 기다려 주세요." : message || "결제 정보를 확인한 뒤 다시 시도해 주세요.")}</p>
+      <div class="complete-icon">${isProcessing || isRecovery ? icons.lock : icons.close}</div>
+      <h1>${title}</h1>
+      <p>${escapeHtml(description)}</p>
+      ${isRecovery ? "<p>이미 승인되었을 수 있으니 새 주문이나 재결제 전에 기존 주문의 결제 결과를 확인해 주세요.</p>" : ""}
       ${orderId ? `<dl><div><dt>주문번호</dt><dd>${escapeHtml(orderId)}</dd></div></dl>` : ""}
       <div class="complete-actions">
-        ${!isProcessing && orderId ? `<button class="primary-btn" type="button" data-payment-retry="${escapeHtml(orderId)}">결제 다시 시도</button>` : ""}
-        ${!isProcessing ? '<button class="secondary-btn" type="button" data-route="/">홈으로 이동</button>' : ""}
+        ${isRecovery && pending ? `<button class="primary-btn" type="button" data-payment-confirm-recovery="${escapeHtml(orderId)}">결제 결과 다시 확인</button>` : ""}
+        ${isRecovery && orderId ? `<button class="${pending ? "secondary-btn" : "primary-btn"}" type="button" data-route="/order/${escapeHtml(orderId)}">기존 주문 확인</button>` : ""}
+        ${isRecovery && orderId ? `<button class="secondary-btn" type="button" data-payment-reauth="${escapeHtml(orderId)}">다시 로그인</button>` : ""}
+        ${!isProcessing && !isRecovery && orderId && canRetry ? `<button class="primary-btn" type="button" data-payment-retry="${escapeHtml(orderId)}">결제 다시 시도</button>` : ""}
+        ${!isProcessing && !isRecovery && orderId && !canRetry ? `<button class="primary-btn" type="button" data-route="/order/${escapeHtml(orderId)}">주문 내역 확인</button>` : ""}
+        ${!isProcessing && !isRecovery ? '<button class="secondary-btn" type="button" data-route="/">홈으로 이동</button>' : ""}
       </div>
     </section>
   `);
+}
+
+async function handlePaymentReauthentication(orderId) {
+  if (!/^[A-Z0-9_-]{6,64}$/.test(orderId)) return;
+  // Clear a stale local login through the existing logout flow without removing
+  // the saved confirmation tuple; login returns to this same order's recovery.
+  setAuthRedirect(`/payment/recovery?orderId=${encodeURIComponent(orderId)}`);
+  await handleLogout("/login", { scope: "local" });
 }
 
 async function handlePaymentReturn() {
@@ -3489,16 +3642,31 @@ async function handlePaymentReturn() {
   const params = paymentReturnParams();
   const orderId = String(params.get("orderId") || "").trim().toUpperCase();
 
-  if (kind === "fail") {
-    replacePaymentReturnUrl("/payment/fail");
+  if (kind === "fail" || kind === "recovery") {
+    replacePaymentReturnUrl(`/payment/${kind}`);
     renderPaymentReturnStatus({
-      kind: "fail",
+      kind,
       orderId: /^[A-Z0-9_-]{6,64}$/.test(orderId) ? orderId : "",
-      message: "결제가 취소되었거나 승인되지 않았습니다. 결제수단을 확인하고 다시 시도해 주세요.",
+      message: kind === "fail" ? "결제가 취소되었거나 승인되지 않았습니다. 결제수단을 확인하고 다시 시도해 주세요." : "",
     });
     return true;
   }
 
+  const actingUserId = state.authUser?.id ?? null;
+  const authEpoch = state.authEpoch || 0;
+  state.paymentConfirmSeq = (state.paymentConfirmSeq || 0) + 1;
+  const confirmationTicket = state.paymentConfirmSeq;
+  const ownsConfirmation = () => confirmationTicket === state.paymentConfirmSeq
+    && authEpoch === (state.authEpoch || 0)
+    && actingUserId === (state.authUser?.id ?? null);
+  const paymentStorage = globalThis.sessionStorage;
+  // The payment client also publishes guest credentials and clears recovery data.
+  // Bind those deferred storage effects to the same owner as the visible result.
+  const ownedStorage = {
+    getItem: (key) => ownsConfirmation() ? paymentStorage?.getItem(key) ?? null : null,
+    setItem: (key, value) => { if (ownsConfirmation()) paymentStorage?.setItem(key, value); },
+    removeItem: (key) => { if (ownsConfirmation()) paymentStorage?.removeItem(key); },
+  };
   renderPaymentReturnStatus({ kind: "processing", orderId });
   try {
     const guestLookup = loadGuestLookupSession(globalThis.sessionStorage);
@@ -3507,6 +3675,7 @@ async function handlePaymentReturn() {
         baseUrl: SUPABASE_URL,
         anonKey: SUPABASE_KEY,
         accessToken: state.authSession?.access_token || "",
+        storage: ownedStorage,
       },
       {
         paymentKey: params.get("paymentKey"),
@@ -3515,21 +3684,31 @@ async function handlePaymentReturn() {
         guestLookupToken: guestLookup?.orderId === orderId ? guestLookup.lookupToken : "",
       }
     );
+    if (!ownsConfirmation()) return true;
     const order = normalizeServerOrder(result);
     if (!order) throw new Error("결제 완료 주문을 확인하지 못했습니다.");
-    state.orders = [order, ...state.orders.filter((item) => item.id !== order.id)];
+    commitServerOrder(order);
     state.paymentRequestState = result.paid ? "paid" : "waiting_for_deposit";
     replacePaymentReturnUrl(`/order/${encodeURIComponent(order.id)}`);
     renderRoute();
     showToast(result.paid ? "결제가 완료되었습니다." : "가상계좌 입금 안내를 확인해 주세요.");
   } catch (error) {
-    state.paymentRequestState = "error";
-    replacePaymentReturnUrl("/payment/fail");
+    if (!ownsConfirmation()) return true;
+    const needsRecovery = ["PAYMENT_CONFIRM_RECOVERY_REQUIRED", "PAYMENT_CONFIRM_AUTH_REQUIRED"].includes(error?.code);
+    // A definitive decline leaves the order payment_failed, so prepare-payment will
+    // refuse it. Advertising "결제 다시 시도" there is a control that cannot succeed.
+    const terminal = terminalConfirmationFailure(error);
+    state.paymentRequestState = needsRecovery ? "recovery_required" : "error";
+    replacePaymentReturnUrl(needsRecovery ? "/payment/recovery" : "/payment/fail");
     renderPaymentReturnStatus({
-      kind: "fail",
+      kind: needsRecovery ? "recovery" : "fail",
       orderId: /^[A-Z0-9_-]{6,64}$/.test(orderId) ? orderId : "",
       message: error?.message || "결제 승인 결과를 확인하지 못했습니다. 같은 주문으로 다시 확인해 주세요.",
+      retryable: !terminal,
     });
+    // Survive a re-render and a reload: the route branch has no error code.
+    state.paymentReturnRetryable = !terminal;
+    if (terminal) rememberTerminalPaymentFailure(orderId, globalThis.sessionStorage, error);
   }
   return true;
 }
@@ -3767,6 +3946,31 @@ function renderAuthPage(mode = "login", redirect = "/mypage") {
     return;
   }
 
+  if (mode === "signup-resend") {
+    layout(`
+      <section class="signup-complete-page">
+        <article class="signup-complete-card panel-card">
+          <h1>인증 메일 재요청</h1>
+          <p>가입 이메일을 입력해 주세요. 계정 존재 여부와 발송 성공 여부는 이 화면에 표시하지 않습니다.</p>
+          <form class="login-form" data-auth-form data-auth-mode="signup-resend">
+            <label class="login-field">
+              <span>가입 이메일</span>
+              <input name="email" type="email" autocomplete="email" value="${escapeHtml(getPendingSignupEmail() || "")}" required />
+            </label>
+            ${renderCaptchaControl()}
+            <button class="primary-btn" type="submit">인증 메일 재요청</button>
+            <p role="status" aria-live="polite" data-signup-resend-result></p>
+          </form>
+          <div class="signup-form-actions signup-complete-actions">
+            <button class="secondary-btn" type="button" data-route="/customer-center">고객센터</button>
+            <button class="primary-btn" type="button" data-route="/login">로그인</button>
+          </div>
+        </article>
+      </section>
+    `);
+    return;
+  }
+
   if (mode === "signup-complete") {
     const pendingEmail = getPendingSignupEmail();
     const pendingLoginId = getPendingSignupLoginId();
@@ -3778,17 +3982,18 @@ function renderAuthPage(mode = "login", redirect = "/mypage") {
           <p>
             ${
               pendingEmail
-                ? `<strong>${escapeHtml(pendingEmail)}</strong> 주소로 인증 메일을 보냈습니다.`
-                : "입력하신 이메일 주소로 인증 메일을 보냈습니다."
+                ? `<strong>${escapeHtml(pendingEmail)}</strong> 주소의 인증 메일을 확인해 주세요.`
+                : "입력하신 이메일 주소의 인증 메일을 확인해 주세요."
             }
             ${pendingLoginId ? `<br />인증 후 <strong>${escapeHtml(pendingLoginId)}</strong> 아이디로 로그인할 수 있습니다.` : "메일 인증을 완료한 뒤 로그인해 주세요."}
           </p>
           <div class="signup-complete-notice">
             <b>인증 메일이 보이지 않으면</b>
-            <span>스팸함을 확인하거나, 입력 이메일이 잘못된 경우 회원 정보를 다시 입력해 주세요.</span>
+            <span>스팸함을 확인하고, 메일이 계속 보이지 않으면 잠시 후 인증 메일 재요청을 이용해 주세요. 이메일을 잘못 입력한 경우 고객센터에 문의해 주세요.</span>
+            <button class="secondary-btn" type="button" data-route="/signup/resend">인증 메일 재요청</button>
           </div>
           <div class="signup-form-actions signup-complete-actions">
-            <button class="secondary-btn" type="button" data-route="/signup/form">정보 다시 입력</button>
+            <button class="secondary-btn" type="button" data-route="/customer-center">고객센터</button>
             <button class="primary-btn" type="button" data-route="/login">인증 후 로그인</button>
           </div>
         </article>
@@ -3991,6 +4196,7 @@ function renderLoginHelperLinks() {
   return `
     <div class="login-helper-links">
       <span>
+        <button type="button" data-route="/signup/resend">인증 메일 재요청</button>
         <button type="button" data-route="/login/find-id">이메일 로그인 안내</button>
         <button type="button" data-route="/login/find-password">비밀번호 찾기</button>
       </span>
@@ -4088,7 +4294,7 @@ function renderMypageContent() {
       <div class="page-title compact"><p>MY 쇼핑</p><h1>취소 / 반품 / 교환 / 환불</h1></div>
       <section class="mypage-card-grid three">
         <article class="mypage-info-card"><strong>단순변심</strong><p>${shippingPolicy.simpleReturnText}</p><small>반품 배송비 ${money.format(shippingPolicy.simpleReturnFee)}원</small><button class="secondary-btn compact" type="button" data-return-request="simple">접수하기</button></article>
-        <article class="mypage-info-card"><strong>상품 이상</strong><p>${shippingPolicy.defectReturnText}</p><small>수령 후 ${shippingPolicy.defectWindow}</small><button class="secondary-btn compact" type="button" data-return-request="defect">교환/환불 요청</button></article>
+        <article class="mypage-info-card"><strong>상품 이상</strong><p>${shippingPolicy.defectReturnText}</p><small>${shippingPolicy.defectWindow}</small><button class="secondary-btn compact" type="button" data-return-request="defect">교환/환불 요청</button></article>
         <article class="mypage-info-card"><strong>반품 접수</strong><p>고객센터 ${businessProfile.supportPhone}<br />${businessProfile.supportEmail}</p><small>반품 주소 ${businessProfile.returnAddress}</small><button class="secondary-btn compact" type="button" data-route="/customer-center">고객센터 보기</button></article>
       </section>
     `;
@@ -4958,7 +5164,7 @@ function renderTerms() {
       {
         heading: "제6조 (청약철회·교환·반품)",
         paragraphs: [
-          "이용자는 관련 법령에 따라 상품 수령 후 7일 이내 단순변심에 의한 청약철회를 할 수 있으며, 이 경우 왕복 배송비는 구매자가 부담합니다. 상품에 하자가 있거나 표시·광고와 다른 경우에는 수령 후 30일 이내 교환·환불이 가능하며 배송비는 회사가 부담합니다.",
+          "이용자는 관련 법령에 따라 상품 수령 후 7일 이내 단순변심에 의한 청약철회를 할 수 있으며, 이 경우 왕복 배송비는 구매자가 부담합니다. 제품 이상에 대한 수령 후 30일 이내 교환·환불 안내는 법정 권리를 제한하지 않습니다. 상품이 표시·광고 또는 계약 내용과 다르게 제공된 경우에는 상품을 공급받은 날부터 3개월 이내이면서 그 사실을 알았거나 알 수 있었던 날부터 30일 이내에 청약철회할 수 있으며, 이 경우 반품 배송비는 회사가 부담합니다.",
           "로스트볼의 등급 기준 범위 내 외관 상태(미세 스크래치·마킹·변색 등)는 하자에 해당하지 않습니다.",
         ],
       },
@@ -5046,6 +5252,7 @@ function renderBusinessInfo() {
     ["이메일", businessProfile.supportEmail],
     ["운영시간", `평일 ${businessProfile.operationHours}`],
     ["반품 주소", businessProfile.returnAddress],
+    ["호스팅 서비스 제공자", businessProfile.hostingProvider],
   ];
   layout(`
     <section class="page-title">
@@ -5864,6 +6071,8 @@ function renderAdminProductRegisterForm() {
       <label>상품명<input name="name" value="${escapeHtml(template.name || "테일러메이드 TP5 로스트볼")}" data-required-input data-label="상품명" required /></label>
       <label>브랜드<input name="brandName" value="${escapeHtml(template.brandName || "테일러메이드")}" data-required-input data-label="브랜드" required /></label>
       <label>라인/설명<input name="line" value="${escapeHtml(template.line || "")}" data-required-input data-label="라인/설명" required /></label>
+      <label>상품 상세 설명<textarea name="copy" rows="5" maxlength="2000">${escapeHtml(template.copy || "")}</textarea></label>
+      <small class="admin-modal-helper">상품명·라인/설명·상품 상세 설명은 저장 후 고객 상품 화면에 반영됩니다. 이미지 안에 포함된 글자는 상세사진을 교체해야 바뀝니다.</small>
       <label>모델 옵션<input name="models" value="${escapeHtml(optionListValue(template.models))}" data-required-input data-label="모델 옵션" required /></label>
       <label>색상 옵션<input name="colors" value="${escapeHtml(optionListValue(template.colors))}" data-required-input data-label="색상 옵션" required /></label>
       <label>기본 가격<input name="price" inputmode="numeric" value="${escapeHtml(String(template.price || 11900))}" data-required-input data-label="기본 가격" required /></label>
@@ -6913,7 +7122,7 @@ async function handleAdminProductRegister() {
     slug,
     name,
     line,
-    copy: editingProduct?.copy || `${line} 기준으로 등록한 관리자 상품입니다.`,
+    copy: String(formData.get("copy") || "").trim(),
     price,
     colors,
     models,
@@ -7614,7 +7823,11 @@ function bindPageEvents() {
       );
       const matchedOrder = normalizeServerOrder(result);
       if (!matchedOrder) throw new Error("주문 정보를 찾을 수 없습니다.");
-      state.orders = [matchedOrder, ...state.orders.filter((order) => order.id !== matchedOrder.id)];
+      // The lookup just proved this token. Persist it, or payment preparation and any
+      // reload afterwards read empty storage and the customer loses access to the
+      // order they just opened.
+      saveGuestLookupSession(globalThis.sessionStorage, { orderId: matchedOrder.id, lookupToken });
+      commitServerOrder(matchedOrder);
       routeTo(`/order/${matchedOrder.id}`);
     } catch (error) {
       showToast(error.message || "주문 정보를 찾을 수 없습니다.");
@@ -7632,6 +7845,11 @@ function bindPageEvents() {
   document.querySelectorAll("[data-logout]").forEach((node) => {
     node.addEventListener("click", async () => {
       await handleLogout("/");
+    });
+  });
+  document.querySelectorAll("[data-payment-reauth]").forEach((node) => {
+    node.addEventListener("click", async () => {
+      await handlePaymentReauthentication(node.dataset.paymentReauth);
     });
   });
   document.querySelectorAll("[data-buy-now]").forEach((node) =>
@@ -8147,6 +8365,8 @@ async function hydrateFromSupabase() {
   }
 }
 
+if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+
 function renderRoute() {
   state.route = parseRoute();
   bundleRegistry.clear();
@@ -8169,7 +8389,7 @@ function renderRoute() {
     };
     return renderAuthPage(modeBySegment[a] || "login");
   }
-  if (base === "signup") return renderAuthPage(a === "form" ? "signup-form" : a === "complete" ? "signup-complete" : "signup");
+  if (base === "signup") return renderAuthPage(a === "form" ? "signup-form" : a === "complete" ? "signup-complete" : a === "resend" ? "signup-resend" : "signup");
   if (base === "category") return renderCategory(a);
   if (base === "cart") return renderCart();
   if (base === "checkout") return renderCheckout();
@@ -8178,9 +8398,10 @@ function renderRoute() {
     const orderId = String(paymentReturnParams().get("orderId") || "").trim().toUpperCase();
     if (a === "success") return renderPaymentReturnStatus({ kind: "processing", orderId });
     return renderPaymentReturnStatus({
-      kind: "fail",
+      kind: a === "recovery" ? "recovery" : "fail",
       orderId: /^[A-Z0-9_-]{6,64}$/.test(orderId) ? orderId : "",
-      message: "결제를 완료하지 못했습니다. 결제 정보를 확인한 뒤 다시 시도해 주세요.",
+      message: a === "recovery" ? "" : "결제를 완료하지 못했습니다. 결제 정보를 확인한 뒤 다시 시도해 주세요.",
+      retryable: state.paymentReturnRetryable !== false,
     });
   }
   if (base === "mypage") return renderMypage();
@@ -8198,9 +8419,11 @@ function renderRoute() {
 }
 
 window.addEventListener("hashchange", () => {
+  const previousRoute = state.route;
   state.menuOpen = false;
   renderRoute();
-  window.requestAnimationFrame(flushPendingScroll);
+  const nextRoute = state.route;
+  window.requestAnimationFrame(() => completeRouteNavigation(previousRoute, nextRoute));
 });
 renderRoute();
 void configureSupabaseClient().then(() => {

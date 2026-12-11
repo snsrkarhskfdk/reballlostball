@@ -47,6 +47,7 @@ export function createClient(){
 const virtualOrder = {
   id: orderId,
   order_no: "RB-VIRTUAL",
+  payment_environment: "TEST",
   status: "paid",
   payment_status: "done",
   payment_method: "virtual_account",
@@ -62,6 +63,7 @@ const virtualOrder = {
 const paymentOnlyOrder = {
   id: orderId,
   order_no: "RB-VIRTUAL",
+  payment_environment: "TEST",
   status: "paid",
   payment_status: "done",
   payment_method: "virtual_account",
@@ -87,7 +89,18 @@ async function installMocks(page, capture, role = "owner") {
     const view = url.searchParams.get("view");
     const isPayments = role === "payments";
     let body = {};
-    if (url.pathname.endsWith("/admin-console") && request.method() === "GET") {
+    if (url.pathname.endsWith("/admin-orders-page") && request.method() === "GET") {
+      const scope = url.searchParams.get("scope") || "orders";
+      body = {
+        scope,
+        page:Number(url.searchParams.get("page") || 1),
+        pageSize:Number(url.searchParams.get("pageSize") || 50),
+        hasMore:false,
+        canPayments:true,
+        canOrderPii:!isPayments,
+        orders:capture.orders ?? [isPayments?paymentOnlyOrder:virtualOrder],
+      };
+    } else if (url.pathname.endsWith("/admin-console") && request.method() === "GET") {
       if (view === "dashboard") body = { metrics:{paidTodayCount:1,grossTodayKrw:26000,refundsTodayKrw:0,netTodayKrw:26000,pendingShipping:isPayments?undefined:1,lowStock:isPayments?undefined:1,outOfStock:isPayments?undefined:0,paymentAlerts:0},recentOrders:[{order_no:"RB-VIRTUAL",status:"paid",total_krw:26000}] };
       else if (view === "orders") body = { canPayments:true,canOrderPii:!isPayments,orders:[isPayments?paymentOnlyOrder:virtualOrder] };
       else if (view === "audit") body = { audit:[],orderEvents:[],people:{} };
@@ -96,7 +109,7 @@ async function installMocks(page, capture, role = "owner") {
     } else if (url.pathname.endsWith("/admin-members")) {
       body = { members:[] };
     } else if (url.pathname.endsWith("/admin-ops-extra") && request.method() === "GET") {
-      if (view === "returns") body = { requests:[],cancelableOrders:[paymentOnlyOrder],canCancel:true };
+      if (view === "returns") body = { requests:capture.requests ?? [],cancelableOrders:[paymentOnlyOrder],canCancel:true };
       else if (view === "inquiries") body = { inquiries:[] };
       else if (view === "reviews") body = { reviews:[] };
       else if (view === "promo") body = { benefits:[],banners:[],canManageBanners:!isPayments };
@@ -177,4 +190,58 @@ test("payments manager sees cancellation finance data without customer shipping 
   await expect(card.locator(".sm-note-form")).toHaveCount(0);
   await expect(card.locator(".sm-note-list")).toHaveCount(0);
   await expect(card.locator("[data-cancel-order]")).toBeVisible();
+});
+
+test("returns identify environments on orders and history, suppressing unknown cancellations", async ({ page }) => {
+  const capture = {
+    orders: [
+      { ...virtualOrder, order_no: "DEMO-LIVE", payment_environment: "LIVE" },
+      { ...virtualOrder, order_no: "DEMO-TEST", canCancel: false },
+      { ...virtualOrder, order_no: "DEMO-LEGACY", payment_environment: undefined },
+      { ...virtualOrder, order_no: "DEMO-CONFLICT", paymentEnvironment: "LIVE" },
+    ],
+    requests: [{ id: "demo", orders: { order_no: "DEMO-HISTORY", payment_environment: "TEST" }, status: "completed" }],
+  };
+  await installMocks(page, capture);
+  await page.locator('[data-tab="returns"]').click();
+  const list = page.locator("[data-extra-returns]");
+  await expect(list.locator("[data-payment-environment]")).toHaveText([
+    "LIVE", "TEST 결제", "결제환경 미확인", "결제환경 미확인", "TEST 결제",
+  ]);
+  await expect(list.locator("[data-extra-cancel]")).toHaveCount(1);
+  await expect(list.locator("[data-extra-cancel]")).toHaveAttribute("data-extra-cancel", "DEMO-LIVE");
+});
+
+test("first SKU accepts whole won prices including 15000 and rejects zero and fractions", async ({ page }) => {
+  const capture = { adminOps: [], paymentCancel: [] };
+  await installMocks(page, capture);
+  await page.locator('[data-tab="products"]').click();
+  await page.locator("[data-product-create-extra]").click();
+  const form = page.locator("[data-product-create-form-extra]");
+  await expect(form.locator('[name="brandId"] option')).toHaveCount(1);
+  await form.locator('[name="name"]').fill("샘플 상품");
+  await form.locator('[name="slug"]').fill("sample-first-sku");
+  await form.locator('[name="sku"]').fill("SAMPLE-FIRST");
+  const price = form.locator('[name="priceKrw"]');
+  for (const invalid of ["0", "15000.5"]) {
+    await price.fill(invalid);
+    expect(await price.evaluate((node) => node.checkValidity())).toBe(false);
+  }
+  await price.fill("15000");
+  await form.getByRole("button", { name: "등록", exact: true }).click();
+  await expect.poll(() => capture.adminOps.length).toBe(1);
+  await expect(form).toBeHidden();
+  await expect(price).toHaveValue("");
+  expect(capture.adminOps[0]).toMatchObject({ action: "product_create", payload: { priceKrw: 15000 } });
+});
+
+test("owner can read all product text fields at standard desktop width", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await installMocks(page, { adminOps: [], paymentCancel: [] });
+  await page.locator('[data-tab="products"]').click();
+  for (const name of ["productName", "productSubtitle", "productSummary"]) {
+    const field = page.locator(`[name="${name}"]`);
+    await expect(field).toBeVisible();
+    expect(await field.evaluate((node) => node.clientWidth)).toBeGreaterThan(180);
+  }
 });

@@ -7,6 +7,7 @@ import {
   readJson,
   safeLog,
 } from "../_shared/http.ts";
+import { paymentKeyEnvironmentOrNull, shippablePaymentEnvironments } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, serviceSelect, sessionUser } from "../_shared/supabase.ts";
 
@@ -54,13 +55,13 @@ async function dashboardView(roles: Role[]): Promise<AnyRow> {
 
   const [orders, payments, refunds, variants] = await Promise.all([
     canOrders
-      ? serviceSelect<AnyRow[]>(`/rest/v1/orders?select=id,order_no,status,payment_status,total_krw,created_at,updated_at&order=created_at.desc&limit=500`)
+      ? serviceSelect<AnyRow[]>(`/rest/v1/orders?select=id,order_no,status,payment_status,payment_environment,total_krw,created_at,updated_at&order=created_at.desc&limit=500`)
       : Promise.resolve([]),
     canPayments
-      ? serviceSelect<AnyRow[]>(`/rest/v1/payments?select=order_id,status,approved_amount,canceled_amount,approved_at,canceled_at,last_reconcile_error,reconcile_attempts&order=created_at.desc&limit=500`)
+      ? serviceSelect<AnyRow[]>(`/rest/v1/payments?select=order_id,status,approved_amount,canceled_amount,approved_at,canceled_at,last_reconcile_error,reconcile_attempts,orders(payment_environment)&order=created_at.desc&limit=500`)
       : Promise.resolve([]),
     canPayments
-      ? serviceSelect<AnyRow[]>(`/rest/v1/payment_refunds?select=cancel_amount,refund_status,requested_at,completed_at&order=requested_at.desc&limit=1000`)
+      ? serviceSelect<AnyRow[]>(`/rest/v1/payment_refunds?select=cancel_amount,refund_status,requested_at,completed_at,payments(orders(payment_environment))&order=requested_at.desc&limit=1000`)
       : Promise.resolve([]),
     canProducts
       ? serviceSelect<AnyRow[]>(`/rest/v1/product_variants?select=id,sku,stock_qty,low_stock_threshold,active,product_id&active=eq.true&limit=1200`)
@@ -68,14 +69,23 @@ async function dashboardView(roles: Role[]): Promise<AnyRow> {
   ]);
 
   const metrics: AnyRow = {};
+  // Real revenue/settlement is LIVE only. TEST and UNKNOWN (unclassified) rows never count.
+  const embeddedEnvironment = (row: unknown): string =>
+    String(((row || {}) as AnyRow).payment_environment || "UNKNOWN");
+  if (canOrders) {
+    metrics.testOrders = orders.filter((o) => o.payment_environment === "TEST").length;
+    metrics.unclassifiedOrders = orders.filter((o) => embeddedEnvironment(o) === "UNKNOWN").length;
+  }
   if (canPayments) {
     const start = new Date(kstDayStartIso()).getTime();
     const approvedToday = payments.filter((p) =>
-      Number(p.approved_amount || 0) > 0
+      embeddedEnvironment(p.orders) === "LIVE"
+      && Number(p.approved_amount || 0) > 0
       && new Date(String(p.approved_at || 0)).getTime() >= start
     );
     const completedRefundsToday = refunds.filter((r) =>
-      String(r.refund_status) === "completed"
+      embeddedEnvironment(((r.payments || {}) as AnyRow).orders) === "LIVE"
+      && String(r.refund_status) === "completed"
       && new Date(String(r.completed_at || 0)).getTime() >= start
     );
     const grossTodayKrw = approvedToday.reduce((sum, p) => sum + Number(p.approved_amount || 0), 0);
@@ -87,7 +97,9 @@ async function dashboardView(roles: Role[]): Promise<AnyRow> {
     metrics.paymentAlerts = payments.filter((p) => cleanString(p.last_reconcile_error, 500) || Number(p.reconcile_attempts || 0) >= 5).length;
   }
   if (canShipping) {
-    metrics.pendingShipping = orders.filter((o) => ["paid", "shipping_ready", "shipped"].includes(String(o.status))).length;
+    const shippable = new Set<string>(shippablePaymentEnvironments());
+    metrics.pendingShipping = orders.filter((o) => ["paid", "shipping_ready", "shipped"].includes(String(o.status))
+      && shippable.has(embeddedEnvironment(o))).length;
   }
   if (canProducts) {
     metrics.lowStock = variants.filter((v) => {
@@ -104,18 +116,23 @@ async function ordersView(roles: Role[]): Promise<AnyRow> {
   requireAny(roles, ORDER_ROLES, "주문 정보를 조회할 권한이 없습니다.");
   const canPayments = hasAny(roles, PAYMENT_ROLES);
   const canOrderPii = hasAny(roles, ORDER_PII_ROLES);
-  const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at";
+  const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,payment_environment,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at";
   const fullOrderSelect = `${safeOrderSelect},profile_id,address_snapshot,shipping_carrier,tracking_number,shipped_at,delivered_at,order_items(product_name,variant_name,unit_price_krw,qty,line_total_krw)`;
   const orderParams = new URLSearchParams({
     select: canOrderPii ? fullOrderSelect : safeOrderSelect,
     order: "created_at.desc",
     limit: "250",
   });
-  const [orders, payments, noteEvents] = await Promise.all([
-    serviceSelect<AnyRow[]>(`/rest/v1/orders?${orderParams}`),
-    serviceSelect<AnyRow[]>(`/rest/v1/payments?select=order_id,provider,method,status,requested_amount,approved_amount,canceled_amount,approved_at,canceled_at,reconcile_attempts,last_reconcile_error,transaction_id,approval_no&order=created_at.desc&limit=400`),
-    canOrderPii
-      ? serviceSelect<AnyRow[]>(`/rest/v1/order_events?select=order_id,event_type,payload_json,actor_user_id,created_at&event_type=eq.admin_note&order=created_at.desc&limit=500`)
+  const orders = await serviceSelect<AnyRow[]>(`/rest/v1/orders?${orderParams}`);
+  const orderIds = orders.map((order) => String(order.id || "")).filter((id) => UUID_PATTERN.test(id));
+  // Use the same scoped RPCs as the paged view. A global time window can hide
+  // a payment or let an older attempt replace the latest refund method.
+  const [payments, noteEvents] = await Promise.all([
+    orderIds.length
+      ? rpc<AnyRow[]>("admin_order_latest_payments_v1", { p_order_ids: orderIds })
+      : Promise.resolve([]),
+    canOrderPii && orderIds.length
+      ? rpc<AnyRow[]>("admin_order_notes_page_v1", { p_order_ids: orderIds, p_limit_per_order: 5 })
       : Promise.resolve([]),
   ]);
   const paymentMap = new Map(payments.map((payment) => {
@@ -138,6 +155,7 @@ async function ordersView(roles: Role[]): Promise<AnyRow> {
     if ((notes.get(id)?.length || 0) < 5) notes.get(id)?.push(event);
   }
   const cancelableStatuses = new Set(["payment_auth_started", "waiting_for_deposit", "paid", "partially_canceled"]);
+  const keyEnvironment = paymentKeyEnvironmentOrNull();
   return {
     canPayments,
     canOrderPii,
@@ -146,7 +164,9 @@ async function ordersView(roles: Role[]): Promise<AnyRow> {
       piiRedacted: !canOrderPii,
       payment: paymentMap.get(String(order.id)) || null,
       notes: canOrderPii ? notes.get(String(order.id)) || [] : [],
-      canCancel: canPayments && cancelableStatuses.has(String(order.status)),
+      paymentEnvironment: String(order.payment_environment || "UNKNOWN"),
+      canCancel: canPayments && cancelableStatuses.has(String(order.status))
+        && Boolean(keyEnvironment) && order.payment_environment === keyEnvironment,
     })),
   };
 }

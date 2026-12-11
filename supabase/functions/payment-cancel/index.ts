@@ -18,6 +18,7 @@ import {
 import {
   normalizedProviderResult,
   normalizeRefundReceiveAccount,
+  paymentKeyEnvironment,
   paymentProvider,
 } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
@@ -54,9 +55,12 @@ Deno.serve(async (req: Request) => {
     if (!user && !guestTokenHash) throw new HttpError(403, "ORDER_ACCESS_DENIED", "주문을 확인할 수 없습니다.");
     await enforceRateLimit(req, "payment_cancel", `${user?.id || guestTokenHash}:${orderNo}`, 8, 900, 900);
 
+    // Server key decides the environment; an order from the other one (or UNKNOWN) is refused
+    // in the same DB transaction as the claim, before any provider call.
+    const keyEnvironment = paymentKeyEnvironment();
     attemptKey = `cancel_${await sha256Hex(`${orderNo}:${requestId}`)}`;
     const requestHash = await sha256Hex(stableStringify({ orderNo, reason, refundAccountFingerprint }));
-    const claim = await rpc<Record<string, unknown>>("claim_payment_cancellation_v1", {
+    const claim = await rpc<Record<string, unknown>>("claim_payment_cancellation_env_v1", {
       p_order_no: orderNo,
       p_actor_user_id: user?.id || null,
       p_guest_token_hash: guestTokenHash,
@@ -64,14 +68,28 @@ Deno.serve(async (req: Request) => {
       p_request_hash: requestHash,
       p_reason: reason,
       p_sensitive_request_ciphertext: sensitiveRequestCiphertext,
+      p_key_environment: keyEnvironment,
     });
-    if (new Set(["succeeded", "partially_succeeded"]).has(String(claim.attemptStatus)) || claim.status === "canceled") {
-      return jsonResponse(req, {
-        order: claim,
-        duplicate: true,
-        partial: claim.attemptStatus === "partially_succeeded",
-        retryRequiresNewKey: claim.attemptStatus === "partially_succeeded",
-      });
+    if (claim.paymentEnvironment !== keyEnvironment) {
+      throw new HttpError(409, "PAYMENT_ENVIRONMENT_MISMATCH", "결제 환경이 확인되지 않은 주문은 취소할 수 없습니다.");
+    }
+    if (claim.status === "canceled") {
+      // A replay must not expose the provider payment key or internal attempt fields.
+      const order = Object.fromEntries(Object.entries(claim).filter(([field]) => [
+        "id", "orderNo", "status", "paymentStatus", "paymentMethod", "paymentProvider",
+        "subtotalKrw", "shippingKrw", "discountKrw", "totalKrw", "refundAmount", "createdAt",
+      ].includes(field)));
+      return jsonResponse(req, { order, duplicate: true, canceled: true });
+    }
+    if (claim.duplicate === true) {
+      if (!new Set(["started", "in_progress", "unknown"]).has(String(claim.attemptStatus))) {
+        throw new HttpError(409, "CANCELLATION_REVIEW_REQUIRED", "기존 취소 처리 결과를 고객센터에 확인해 주세요.");
+      }
+      // Only the leased reconciler can retry an uncertain provider operation.
+      // Local-only cancellations have no external side effect and can resume here.
+      if (claim.localOnly !== true) {
+        throw new HttpError(409, "ORDER_CANCELLATION_PENDING", "취소 처리 중입니다. 다시 요청하지 말고 주문 상태를 확인해 주세요.");
+      }
     }
     const cancelAmount = Number(claim.cancelAmount) || 0;
     const canceledAmountBefore = Number(claim.canceledAmountBefore) || 0;
@@ -83,9 +101,16 @@ Deno.serve(async (req: Request) => {
     let safePayload: Record<string, unknown> = {};
     if (claim.localOnly !== true) {
       const paymentKey = cleanString(claim.paymentKey, 200);
-      if (!paymentKey || cancelAmount < 1) throw new HttpError(409, "PAYMENT_NOT_CANCELABLE", "결제를 취소할 수 없습니다.");
+      const provider = paymentProvider();
+      const total = Number(claim.totalKrw);
+      if (!paymentKey || !Number.isSafeInteger(cancelAmount) || cancelAmount < 1
+          || !Number.isSafeInteger(canceledAmountBefore) || canceledAmountBefore < 0
+          || (provider.name === "toss_payments" && (!Number.isSafeInteger(total)
+              || total !== canceledAmountBefore + cancelAmount))) {
+        throw new HttpError(409, "PAYMENT_NOT_CANCELABLE", "결제를 취소할 수 없습니다.");
+      }
       try {
-        const result = await paymentProvider().cancel({
+        const result = await provider.cancel({
           paymentKey,
           cancelReason: reason,
           cancelAmount,
@@ -94,8 +119,12 @@ Deno.serve(async (req: Request) => {
           refundReceiveAccount: refundReceiveAccount || undefined,
         });
         const normalized = normalizedProviderResult(result);
+        if (normalized.paymentKey !== paymentKey
+            || (provider.name === "toss_payments" && (normalized.orderId !== orderNo || normalized.amount !== total))) {
+          throw new ProviderError(409, "CANCEL_PROVIDER_MISMATCH", "Cancellation response mismatch", false, result);
+        }
         if (normalized.status !== "CANCELED"
-            || normalized.canceledAmount < canceledAmountBefore + cancelAmount) {
+            || normalized.canceledAmount !== canceledAmountBefore + cancelAmount) {
           // This endpoint requests the entire remaining balance. A partial provider result
           // must be reconciled by the authoritative webhook instead of being booked as full.
           throw new ProviderError(409, "CANCEL_NOT_FULL", "Cancellation did not finish in full", false, result);
@@ -103,7 +132,8 @@ Deno.serve(async (req: Request) => {
         safePayload = normalized.safePayload;
       } catch (error) {
         if (error instanceof ProviderError) {
-          await rpc("fail_payment_cancellation_v1", {
+          await rpc("fail_payment_cancellation_env_v1", {
+            p_key_environment: keyEnvironment,
             p_order_no: orderNo,
             p_idempotency_key: attemptKey,
             p_error_code: error.code,
@@ -118,7 +148,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const order = await rpc<Record<string, unknown>>("finalize_payment_cancellation_v1", {
+    const order = await rpc<Record<string, unknown>>("finalize_payment_cancellation_env_v1", {
+      p_key_environment: keyEnvironment,
       p_order_no: orderNo,
       p_idempotency_key: attemptKey,
       p_cancel_amount: cancelAmount,
@@ -128,6 +159,10 @@ Deno.serve(async (req: Request) => {
     });
     return jsonResponse(req, { order, canceled: true });
   } catch (error) {
+    if (error instanceof HttpError && error.code === "RBREV") {
+      return publicErrorResponse(req, new HttpError(409, "CANCELLATION_REVIEW_REQUIRED",
+        "기존 취소 처리 결과를 고객센터에 확인해 주세요."));
+    }
     if (!(error instanceof HttpError || error instanceof ProviderError)) safeLog("payment-cancel", req, "UNEXPECTED_ERROR");
     return publicErrorResponse(req, error, "결제 취소 요청을 처리하지 못했습니다.");
   }

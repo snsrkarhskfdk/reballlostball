@@ -21,12 +21,24 @@ import {
 import {
   normalizedProviderResult,
   paymentConfirmationDisposition,
+  paymentKeyEnvironment,
   paymentProvider,
 } from "../_shared/payments.ts";
 import { enforceRateLimit } from "../_shared/security.ts";
 import { rpc, sessionUser } from "../_shared/supabase.ts";
 
 const TOSS_CONFIRM_ENDPOINT = "https://api.tosspayments.com/v1/payments/confirm";
+
+// Order states in which the customer legitimately still owns a settled order and
+// therefore must receive a rotated guest lookup token. canceled / partially_canceled
+// / refunded are rejected earlier with ORDER_PAYMENT_TERMINATED and never reach here.
+const SETTLED_ORDER_STATUSES = new Set([
+  "waiting_for_deposit",
+  "paid",
+  "shipping_ready",
+  "shipped",
+  "delivered",
+]);
 
 function guestTokenSecret(): string {
   const secret = Deno.env.get("GUEST_ORDER_TOKEN_SECRET") || "";
@@ -87,7 +99,18 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    if (!user && !guestTokenHash) throw new HttpError(403, "ORDER_ACCESS_DENIED", "주문을 확인할 수 없습니다.");
+    if (!user && !guestTokenHash) {
+      // Separate "we could not authenticate this caller at all" from "this caller is
+      // authenticated but does not own the order". Only the second is definitive.
+      // A member whose session did not survive the provider round trip must get a
+      // recoverable 401 so the browser keeps the confirmation tuple and can offer
+      // re-authentication, instead of a 403 that makes it discard the tuple.
+      const suppliedCredential = req.headers.has("authorization")
+        || Boolean(guestToken)
+        || Boolean(suppliedReturnToken);
+      if (!suppliedCredential) throw new HttpError(401, "AUTH_REQUIRED", "로그인 상태를 확인해 주세요.");
+      throw new HttpError(403, "ORDER_ACCESS_DENIED", "주문을 확인할 수 없습니다.");
+    }
     await enforceRateLimit(req, "payment_confirm", `${user?.id || guestTokenHash}:${orderNo}`, 12, 900, 900);
 
     const paymentKeyHash = await sha256Hex(paymentKey);
@@ -101,7 +124,12 @@ Deno.serve(async (req: Request) => {
     const rotateGuestLookupToken = async (orderLike: Record<string, unknown>): Promise<string | null> => {
       if (!replacementGuestLookupToken || !replacementGuestLookupTokenHash) return null;
       const status = String(orderLike.status || "");
-      if (!new Set(["paid", "waiting_for_deposit"]).has(status)) return null;
+      // Every state at or after settlement, not just the two the confirmation
+      // itself can produce. If the original confirmation response was lost and an
+      // administrator has since advanced fulfilment, a retry inside the capability
+      // window still settles successfully — but omitting the rotated token here made
+      // the browser drop its last credential and the order reload 404.
+      if (!SETTLED_ORDER_STATUSES.has(status)) return null;
       const rotated = await rpc<boolean>("rotate_guest_lookup_token_after_payment_v2", {
         p_order_no: orderNo,
         p_new_guest_token_hash: replacementGuestLookupTokenHash,
@@ -111,7 +139,14 @@ Deno.serve(async (req: Request) => {
 
     attemptKey = `confirm_${await sha256Hex(`${orderNo}:${paymentKeyHash}`)}`;
     const requestHash = await sha256Hex(stableStringify({ orderNo, paymentKeyHash, amount }));
-    const claim = await rpc<Record<string, unknown>>("claim_payment_confirmation_v1", {
+    // Never confirm an UNKNOWN or other-environment order with this server key.
+    const keyEnvironment = paymentKeyEnvironment();
+    await rpc("assert_order_payment_environment_v1", {
+      p_order_no: orderNo,
+      p_key_environment: keyEnvironment,
+    });
+    const claim = await rpc<Record<string, unknown>>("claim_payment_confirmation_env_v1", {
+      p_key_environment: keyEnvironment,
       p_order_no: orderNo,
       p_actor_user_id: user?.id || null,
       p_guest_token_hash: guestTokenHash,
@@ -171,7 +206,8 @@ Deno.serve(async (req: Request) => {
           }
         }
         if (!payment) {
-          await rpc("fail_payment_confirmation_v1", {
+          await rpc("fail_payment_confirmation_env_v1", {
+            p_key_environment: keyEnvironment,
             p_order_no: orderNo,
             p_idempotency_key: attemptKey,
             p_error_code: error.code,
@@ -190,7 +226,8 @@ Deno.serve(async (req: Request) => {
 
     const normalized = normalizedProviderResult(payment!);
     if (normalized.paymentKey !== paymentKey || normalized.orderId !== orderNo || normalized.amount !== amount) {
-      await rpc("fail_payment_confirmation_v1", {
+      await rpc("fail_payment_confirmation_env_v1", {
+        p_key_environment: keyEnvironment,
         p_order_no: orderNo,
         p_idempotency_key: attemptKey,
         p_error_code: "PROVIDER_RESPONSE_MISMATCH",
@@ -203,7 +240,8 @@ Deno.serve(async (req: Request) => {
     const disposition = paymentConfirmationDisposition(normalized.status);
     if (disposition !== "success") {
       const definitive = disposition === "terminal_failure";
-      await rpc("fail_payment_confirmation_v1", {
+      await rpc("fail_payment_confirmation_env_v1", {
+        p_key_environment: keyEnvironment,
         p_order_no: orderNo,
         p_idempotency_key: attemptKey,
         p_error_code: normalized.status,
@@ -220,7 +258,8 @@ Deno.serve(async (req: Request) => {
 
     const secretHash = normalized.secret ? await sha256Hex(normalized.secret) : null;
     const method = normalizePaymentMethod(claim.paymentMethod);
-    const order = await rpc<Record<string, unknown>>("finalize_payment_confirmation_v1", {
+    const order = await rpc<Record<string, unknown>>("finalize_payment_confirmation_env_v1", {
+      p_key_environment: keyEnvironment,
       p_order_no: orderNo,
       p_idempotency_key: attemptKey,
       p_payment_key: paymentKey,

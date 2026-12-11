@@ -40,6 +40,7 @@ const state = {
   dashboard: null,
   products: [],
   orders: [],
+  shippingOrders: [],
   members: [],
   audit: null,
   settings: null,
@@ -139,6 +140,13 @@ function statusBadgeClass(value) {
   return "";
 }
 
+// Every order shows its payment environment; TEST/UNKNOWN are never real revenue or shippable.
+function paymentEnvironmentBadge(order) {
+  const env = String(order?.paymentEnvironment || order?.payment_environment || "UNKNOWN");
+  const view = { LIVE: ["", "LIVE"], TEST: ["sm-badge--warn", "TEST 결제"] }[env] || ["sm-badge--bad", "결제환경 미확인"];
+  return `<span class="sm-badge ${view[0]}" data-payment-environment="${escapeHtml(env)}">${escapeHtml(view[1])}</span>`;
+}
+
 function addressValue(order) {
   const a = order?.address_snapshot || {};
   return {
@@ -208,7 +216,35 @@ function applyPermissions() {
   setTab(state.activeTab, { load: false });
 }
 
+// The console and its extension modules retain separate data, forms and async reads.
+// End their shared document on an identity boundary, including cross-tab sign-out.
+// Never display the previous operator's cached DOM while resolving the next roles.
+let retired = false;
+function retireConsole() {
+  if (retired) return;
+  retired = true;
+  Object.assign(state, {
+    session: null, roles: [], dashboard: null, products: [], orders: [], shippingOrders: [],
+    members: [], audit: null, settings: null, staff: [], uploadContext: null,
+  });
+  document.body.replaceChildren("관리자 세션을 다시 확인하고 있습니다.");
+}
+
+// A suspended tab can miss sign-out events in the browser history cache.
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted && state.session?.user?.id) retireConsole();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && retired) location.reload();
+});
+
 async function authorizeSession(session) {
+  if (retired) return;
+  if (state.session?.user?.id && state.session.user.id !== session?.user?.id) {
+    retireConsole();
+    location.reload();
+    return;
+  }
   state.session = session;
   if (!session?.user?.id) {
     state.roles = [];
@@ -220,6 +256,7 @@ async function authorizeSession(session) {
   } catch {
     state.roles = [];
   }
+  if (retired) return;
   if (!state.roles.some((role) => ADMIN_ROLES.has(role))) {
     showPanel("denied");
     return;
@@ -240,14 +277,18 @@ async function login(email, password) {
 }
 
 async function logout() {
-  await supabase?.auth.signOut();
-  Object.assign(state, {
-    session: null, roles: [], dashboard: null, products: [], orders: [], members: [], audit: null, settings: null, staff: [],
-  });
-  $("[data-user-label]").hidden = true;
-  $("[data-refresh-all]").hidden = true;
-  $$('[data-logout]').forEach((node) => { node.hidden = true; });
-  showPanel("login");
+  retireConsole();
+  try {
+    const result = await supabase.auth.signOut();
+    if (result?.error) throw result.error;
+    location.reload();
+  } catch {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "로그아웃 다시 시도";
+    retry.addEventListener("click", logout, { once: true });
+    document.body.replaceChildren("로그아웃을 확인할 수 없습니다. 이 기기를 다른 사람에게 넘기기 전에 다시 시도해 주세요. ", retry);
+  }
 }
 
 async function loadDashboard() {
@@ -280,7 +321,7 @@ function renderDashboard() {
 
   const recent = state.dashboard?.recentOrders || [];
   $("[data-recent-orders]").innerHTML = recent.length ? `<div class="sm-mini-orders">${recent.map((order) => `
-    <div class="sm-mini-order"><b>${escapeHtml(order.order_no)}</b><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span><span>₩${money.format(Number(order.total_krw) || 0)}</span></div>`).join("")}</div>` : '<div class="sm-empty">최근 주문이 없습니다.</div>';
+    <div class="sm-mini-order"><b>${escapeHtml(order.order_no)}</b><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}<span>₩${money.format(Number(order.total_krw) || 0)}</span></div>`).join("")}</div>` : '<div class="sm-empty">최근 주문이 없습니다.</div>';
 
   const checks = [
     ["결제 복구 경고", Number(metrics.paymentAlerts || 0), "건"],
@@ -337,8 +378,9 @@ function renderProducts() {
     const variants = [...(product.product_variants || [])].sort((a, b) => String(a.sku).localeCompare(String(b.sku)));
     const metadata = canMetadata ? `
       <label class="sm-field">상품명<input class="sm-input" name="productName" value="${escapeHtml(product.name)}" /></label>
-      <label class="sm-field">한줄 설명<input class="sm-input" name="productSubtitle" value="${escapeHtml(product.subtitle || "")}" /></label>
-      <label class="sm-field">상세 요약<input class="sm-input" name="productSummary" value="${escapeHtml(product.summary || "")}" /></label>` : "";
+      <label class="sm-field">한줄 설명<input class="sm-input" name="productSubtitle" maxlength="240" value="${escapeHtml(product.subtitle || "")}" /></label>
+      <label class="sm-field">상품 상세 설명<textarea class="sm-input" name="productSummary" rows="5" maxlength="2000">${escapeHtml(product.summary || "")}</textarea></label>
+      <p class="sm-muted">상품명·한줄 설명·상품 상세 설명은 이 상품 저장 후 쇼핑몰에 반영됩니다. 줄바꿈도 유지됩니다. 이미지 안의 글자는 상세사진을 교체해 주세요.</p>` : "";
     return `<article class="sm-product" data-product-id="${escapeHtml(product.id)}">
       <div class="sm-product-head">
         <img class="sm-product-image" src="${escapeHtml(mediaUrl(productRepresentative(product)))}" alt="${escapeHtml(product.name)} 대표 사진" />
@@ -379,7 +421,7 @@ async function saveProduct(productId) {
     productPatch.subtitle = card.querySelector('[name="productSubtitle"]')?.value.trim() || "";
     productPatch.summary = card.querySelector('[name="productSummary"]')?.value.trim() || "";
   }
-  const variants = [...card.querySelectorAll("[data-variant-id]")].map((row) => ({
+  const variants = [...card.querySelectorAll(".sm-variant[data-variant-id]")].map((row) => ({
     id: row.dataset.variantId,
     priceKrw: Number(row.querySelector('[name="price"]')?.value),
     stockQty: Number(row.querySelector('[name="stock"]')?.value),
@@ -481,21 +523,28 @@ async function loadOrders() {
   setBusy(true);
   try {
     const payload = await adminView("orders");
-    state.orders = payload.orders || [];
-    renderAllOrders();
-    renderShipping();
+    if (retired) return;
+    // Only the shipping endpoint scope applies the server-side environment filter.
+    // All-orders and background refreshes must never seed the dispatch controls.
+    if (payload.scope === "shipping") {
+      state.shippingOrders = payload.orders || [];
+      renderShipping();
+    } else if (payload.scope === "orders") {
+      state.orders = payload.orders || [];
+      renderAllOrders();
+    }
   } catch (error) {
-    toast(error?.message || "주문 정보를 불러오지 못했습니다.", { long: true });
+    if (error?.code !== "FILTER_SUPERSEDED") toast(error?.message || "주문 정보를 불러오지 못했습니다.", { long: true });
   } finally { setBusy(false); }
 }
 
 function filteredAllOrders() {
-  const q = state.ordersSearch.trim().toLowerCase();
+  const q = state.ordersSearch.trim().slice(0, 120).toLowerCase();
   return state.orders.filter((order) => {
     if (state.orderStatusFilter && order.status !== state.orderStatusFilter) return false;
     if (!q) return true;
     const address = addressValue(order);
-    const haystack = [order.order_no, address.name, address.phone, address.road, ...(order.order_items || []).map((item) => `${item.product_name} ${item.variant_name}`)].filter(Boolean).join(" ").toLowerCase();
+    const haystack = [order.order_no, address.name, address.phone, address.road, ...(order.order_items || []).map((item) => `${item.product_name || ""} ${item.variant_name || ""}`.trim())].filter(Boolean).join(" ").toLowerCase();
     return haystack.includes(q);
   });
 }
@@ -542,7 +591,7 @@ function renderAllOrders() {
   list.innerHTML = orders.map((order) => {
     const address = addressValue(order);
     return `<article class="sm-order" data-order-id="${escapeHtml(order.id)}" data-order-no="${escapeHtml(order.order_no)}">
-      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · 총 ₩${money.format(Number(order.total_krw) || 0)} · 환불 ₩${money.format(Number(order.refund_amount) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span></div>
+      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · 총 ₩${money.format(Number(order.total_krw) || 0)} · 환불 ₩${money.format(Number(order.refund_amount) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}</div>
       <div class="sm-order-grid">
         <div class="sm-order-box"><b>${escapeHtml(address.name || "수취인 미입력")}</b> · ${escapeHtml(address.phone)}<br>${escapeHtml(address.zip)} ${escapeHtml(address.road)} ${escapeHtml(address.detail)}${address.memo ? `<br><span class="sm-muted">메모: ${escapeHtml(address.memo)}</span>` : ""}</div>
         <div class="sm-order-box">${orderItemsHtml(order)}</div>
@@ -594,8 +643,10 @@ async function cancelOrder(card) {
 }
 
 function filteredShippingOrders() {
-  const q = state.shippingSearch.trim().toLowerCase();
-  return state.orders.filter((order) => {
+  const q = state.shippingSearch.trim().slice(0, 120).toLowerCase();
+  return state.shippingOrders.filter((order) => {
+    const env = order.paymentEnvironment ?? order.payment_environment;
+    if (!["LIVE", "TEST"].includes(env) || (order.payment_environment !== undefined && order.payment_environment !== env)) return false;
     if (!["paid", "shipping_ready", "shipped", "delivered"].includes(String(order.status))) return false;
     if (!q) return true;
     const a = addressValue(order);
@@ -617,7 +668,7 @@ function renderShipping() {
     const isShipped = order.status === "shipped";
     const canReady = order.status === "paid";
     return `<article class="sm-order" data-order-id="${escapeHtml(order.id)}">
-      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · ₩${money.format(Number(order.total_krw) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span></div>
+      <div class="sm-order-top"><div><h3>${escapeHtml(order.order_no)}</h3><div class="sm-order-meta">${escapeHtml(formatDate(order.created_at))} · ₩${money.format(Number(order.total_krw) || 0)}</div></div><span class="sm-badge ${statusBadgeClass(order.status)}">${escapeHtml(orderStatusLabel(order.status))}</span>${paymentEnvironmentBadge(order)}</div>
       <div class="sm-order-grid"><div class="sm-order-box"><b>${escapeHtml(a.name || "수취인 미입력")}</b> · ${escapeHtml(a.phone)}<br>${escapeHtml(a.road)} ${escapeHtml(a.detail)}</div><div class="sm-order-box">${orderItemsHtml(order)}</div><div class="sm-order-box">${paymentBoxHtml(order)}</div></div>
       ${isDelivered ? `<div class="sm-order-meta" style="margin-top:12px">배송완료 · ${escapeHtml(order.shipping_carrier || "")} ${escapeHtml(order.tracking_number || "")}</div>` : `<div class="sm-shipping-form">
         <select class="sm-select" name="carrier">${["CJ대한통운","한진택배","롯데택배","우체국택배","로젠택배","경동택배"].map((carrier) => `<option ${order.shipping_carrier === carrier ? "selected" : ""}>${carrier}</option>`).join("")}</select>
@@ -737,14 +788,15 @@ async function saveSettings(event) {
 
 async function savePolicy(event) {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const policyForm = event.currentTarget;
+  const form = new FormData(policyForm);
   const slug = String(form.get("slug") || "").trim().toLowerCase();
   const title = String(form.get("title") || "").trim();
   const bodyMd = String(form.get("bodyMd") || "");
   setBusy(true);
   try {
     await adminAction("policySave", { slug, title, bodyMd, effectiveAt: new Date().toISOString() });
-    event.currentTarget.reset();
+    policyForm.reset();
     toast("새 정책 버전을 발행했습니다.");
     await Promise.all([loadSettings(), loadAudit()]);
   } catch (error) { toast(error?.message || "정책 발행에 실패했습니다.", { long: true }); }
@@ -883,10 +935,10 @@ async function boot() {
     return;
   }
   const { data: { session } } = await supabase.auth.getSession();
-  await authorizeSession(session);
   supabase.auth.onAuthStateChange((_event, nextSession) => {
     if (nextSession?.user?.id !== state.session?.user?.id) authorizeSession(nextSession);
   });
+  await authorizeSession(session);
 }
 
 boot();

@@ -24,6 +24,7 @@ type ProfileRow = {
 type OrderSummaryRow = {
   profile_id?: string | null;
   status?: string | null;
+  payment_environment?: string | null;
   total_krw?: number | null;
   refund_amount?: number | null;
 };
@@ -84,7 +85,7 @@ function fetchProfiles(): Promise<{ rows: ProfileRow[]; truncated: boolean }> {
 function fetchOrders(): Promise<{ rows: OrderSummaryRow[]; truncated: boolean }> {
   return pagedSelect<OrderSummaryRow>(
     "orders",
-    "profile_id,status,total_krw,refund_amount",
+    "profile_id,status,payment_environment,total_krw,refund_amount",
     "created_at.desc",
   );
 }
@@ -127,7 +128,9 @@ Deno.serve(async (req: Request) => {
     ]);
     const orderTotals = new Map<string, { count: number; totalKrw: number }>();
     for (const order of orderResult.rows) {
-      if (!order.profile_id || !PURCHASE_STATUSES.has(String(order.status || ""))) continue;
+      // Member purchase totals are real (LIVE) revenue only.
+      if (!order.profile_id || order.payment_environment !== "LIVE"
+          || !PURCHASE_STATUSES.has(String(order.status || ""))) continue;
       const gross = Number(order.total_krw) || 0;
       const refunded = Math.max(0, Number(order.refund_amount) || 0);
       const net = Math.max(0, gross - refunded);

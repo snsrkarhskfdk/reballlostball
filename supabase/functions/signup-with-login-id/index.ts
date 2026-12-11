@@ -14,14 +14,31 @@ import {
   readJson,
   safeLog,
 } from "../_shared/http.ts";
-import { enforceRateLimit, verifyCaptcha } from "../_shared/security.ts";
+import { clientIp, enforceRateLimit, verifyCaptcha } from "../_shared/security.ts";
 import { authAdmin, authPublic, rpc } from "../_shared/supabase.ts";
 
 const LOGIN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{3,19}$/;
 const GENERIC_RESPONSE = {
   accepted: true,
-  message: "입력한 이메일로 확인 안내를 보냈습니다. 메일을 확인해 주세요.",
+  message: "요청이 접수되었습니다. 인증 메일이 보이지 않으면 스팸함을 확인하고 잠시 후 재요청해 주세요. 문제가 계속되면 고객센터에 문의해 주세요.",
 };
+
+// Upstream mail responses may depend on account existence. Keep delivery status private.
+async function requestSignupEmail(req: Request, email: string): Promise<Response> {
+  try {
+    const resend = await authPublic("/auth/v1/resend", {
+      method: "POST",
+      body: JSON.stringify({ type: "signup", email }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resend.response.ok) {
+      safeLog("signup-with-login-id", req, resend.response.status === 429 ? "EMAIL_RATE_LIMITED" : "EMAIL_REQUEST_FAILED");
+    }
+  } catch {
+    safeLog("signup-with-login-id", req, "EMAIL_REQUEST_FAILED");
+  }
+  return jsonResponse(req, GENERIC_RESPONSE, 202);
+}
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
@@ -31,8 +48,17 @@ Deno.serve(async (req: Request) => {
     assertAllowedOrigin(req);
     if (req.method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", "지원하지 않는 요청입니다.");
     const body = await readJson(req);
-    const loginId = normalizeLoginId(body.loginId);
+    if (body.mode !== undefined && body.mode !== "resend") {
+      throw new HttpError(400, "INVALID_SIGNUP", "지원하지 않는 요청입니다.");
+    }
+    // Both paths share the network and email quotas; CAPTCHA precedes email quota.
+    await enforceRateLimit(req, "auth_signup_pre", clientIp(req), 5, 3600, 3600);
+    await verifyCaptcha(req, body.captchaToken);
     const email = normalizeEmail(body.email);
+    if (!isEmailLike(email)) throw new HttpError(400, "INVALID_SIGNUP", "이메일 주소를 확인해 주세요.");
+    await enforceRateLimit(req, "auth_signup_email", email, 5, 3600, 3600);
+    if (body.mode === "resend") return await requestSignupEmail(req, email);
+    const loginId = normalizeLoginId(body.loginId);
     const password = String(body.password || "");
     const profile = body.profile && typeof body.profile === "object" && !Array.isArray(body.profile)
       ? body.profile as Record<string, unknown>
@@ -41,7 +67,6 @@ Deno.serve(async (req: Request) => {
     const phone = normalizePhone(profile.phone);
 
     await enforceRateLimit(req, "auth_signup", `${loginId}:${email}`, 5, 3600, 3600);
-    await verifyCaptcha(req, body.captchaToken);
 
     if (!LOGIN_ID_PATTERN.test(loginId) || !isEmailLike(email)
         || password.length < 8 || password.length > 72
@@ -99,16 +124,7 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // Resend is intentionally attempted for both new and duplicate email submissions.
-    // The outward response remains identical, preventing account enumeration.
-    const resend = await authPublic("/auth/v1/resend", {
-      method: "POST",
-      body: JSON.stringify({ type: "signup", email }),
-    });
-    if (!resend.response.ok && resend.response.status >= 500) {
-      throw new HttpError(503, "EMAIL_UNAVAILABLE", "확인 메일을 보내지 못했습니다. 잠시 후 다시 시도해 주세요.");
-    }
-    return jsonResponse(req, GENERIC_RESPONSE, 202);
+    return await requestSignupEmail(req, email);
   } catch (error) {
     if (!(error instanceof HttpError)) safeLog("signup-with-login-id", req, "UNEXPECTED_ERROR");
     return publicErrorResponse(req, error, "회원가입 요청을 처리하지 못했습니다.");
