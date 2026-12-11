@@ -16,10 +16,26 @@ select 'stuck_leases', case when count(*) > 0 then 'ALERT' else 'OK' end,
   jsonb_build_object('count', count(*))
 from public.payments where reconcile_lease_until is not null and reconcile_lease_until < now() - interval '10 minutes'
 union all
-select 'scheduler_http', case when count(*) = 0 then 'ALERT' when count(*) filter (where status_code is distinct from 200) > 0 then 'ALERT' else 'OK' end,
-  jsonb_build_object('calls_last_30min', count(*), 'non_200', count(*) filter (where status_code is distinct from 200),
-    'last_status', (array_agg(status_code order by created desc))[1], 'last_at', max(created),
-    'expected_calls', 15)
-from net._http_response where created > now() - interval '30 minutes';
--- Region proof is NOT in this query. Observe the response header x-sb-edge-region of reconcile-payments
--- on an approved TEST run (or Edge logs) and record it in the cutover receipt.
+select 'scheduler_submission',
+  case
+    when count(distinct j.jobid) <> 1 then 'ALERT'
+    when coalesce(bool_and(j.active),false) = false then 'ALERT'
+    when count(r.runid) filter (where r.status = 'succeeded') < 12 then 'ALERT'
+    when count(r.runid) filter (where r.status = 'failed') > 0 then 'ALERT'
+    else 'SUBMISSION_OBSERVED'
+  end,
+  jsonb_build_object('jobs',count(distinct j.jobid),
+    'active',coalesce(bool_and(j.active),false),
+    'submitted_last_30min',count(r.runid) filter (where r.status = 'succeeded'),
+    'failed_last_30min',count(r.runid) filter (where r.status = 'failed'),
+    'last_at',max(r.end_time))
+from cron.job j
+left join cron.job_run_details r on r.jobid=j.jobid and r.start_time > now() - interval '30 minutes'
+where j.jobname='reball-payment-reconciliation'
+union all
+select 'scheduler_http', 'VERIFY_RUNTIME',
+  jsonb_build_object('reason','No job-specific request-ID ledger; global pg_net responses cannot prove reconciliation health');
+-- SUBMISSION_OBSERVED is NOT successful provider reconciliation.
+-- Correlate the job's request ID with its pg_net response, status, timeout,
+-- x-sb-edge-region and failed count during an approved isolated TEST run.
+-- Never infer success from an empty queue or an unrelated HTTP 200.
