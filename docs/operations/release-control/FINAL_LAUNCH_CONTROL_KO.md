@@ -1,8 +1,8 @@
 # FINAL LAUNCH CONTROL — 리볼로스트볼
 
-2026-12-11 KST · [PR #37](https://github.com/snsrkarhskfdk/reballlostball/pull/37) · [현재 SHA 검사](https://github.com/snsrkarhskfdk/reballlostball/pull/37/checks)
+2026-12-12 KST · [PR #37](https://github.com/snsrkarhskfdk/reballlostball/pull/37) · [현재 SHA 검사](https://github.com/snsrkarhskfdk/reballlostball/pull/37/checks)
 
-이 문서에서만 출시 상태를 갱신한다. [이전 판정](https://github.com/snsrkarhskfdk/reballlostball/blob/256b45b8106d8ee0dcbfce5a2c9821a317f72e1c/docs/operations/release-control/FINAL_LAUNCH_CONTROL_KO.md), TASKS, 영수증과 초기 격리 설계는 당시의 이력이다.
+**최신 후보 검증은 [5절](#final-checks)에 기록했다.** 이 문서에서만 출시 상태를 갱신한다. [이전 판정](https://github.com/snsrkarhskfdk/reballlostball/blob/256b45b8106d8ee0dcbfce5a2c9821a317f72e1c/docs/operations/release-control/FINAL_LAUNCH_CONTROL_KO.md), TASKS, 영수증과 초기 격리 설계는 당시의 이력이다.
 
 | 단계 | 판정 | 근거와 종료 조건 |
 |---|---|---|
@@ -14,7 +14,7 @@
 
 **판매 개시 금지.** 운영 P0/P1 잔여 0 판정은 보류한다. REVIEW와 TEST 결제창을 유지한다. SL자재와 다른 프로젝트에는 어떤 변경도 하지 않는다.
 
-## 1. 운영 확인 범위
+## 1. 12월 11일 운영 확인 범위
 
 - [PR 코멘트](https://github.com/snsrkarhskfdk/reballlostball/pull/37#issuecomment-7608977055)에서 추출한 [사전점검 SQL](evidence/REBALL_LIVE_PREFLIGHT_20261211.sql)과 저장본이 일치했다. 운영에서 읽기 전용으로 재검사했다. 기존 RPC 6개 본문·권한, RLS, 활성 예약, 재조정 대기열 4개 항목 통과. 기존 주문 9건의 거래 환경과 Storage는 수동 확인 대상이다. [이전 결과](receipts/PREFLIGHT_RUN_20261211.json)도 보존한다.
 - 운영 DB는 도쿄에서 동작하고 TEST는 중지 상태다. 기존 크론에는 서울 지정이 없다. 30분간 예약 작업 제출 15건 성공, 점검 시 대기·오류·정체된 임대 0건. 제출 성공이나 빈 큐의 200 응답만으로 토스 처리와 실제 리전을 판정할 수 없다.
@@ -22,7 +22,7 @@
 - [기존 8건 적용 이력](receipts/MIGRATION_APPLY_20261210.json)을 유지한다. 12월 11일 후보 SQL 3건, 주문 분류, 재고 변경, 새 Edge와 프런트는 운영 미적용이다. [REVIEW 결제창](receipts/R08_20261210_review_test_window.json)은 이전 확인 기록이다. 새 주문을 만들지 않았다.
 - Storage의 상품 미디어 버킷 설정과 정책 2개 지문이 로컬 재생 결과와 일치했다. 조회 시 저장 객체 0개, RLS 활성. 로컬 모의 권한으로 상품 담당자 접근과 비인가 등록 차단을 확인했다. 전환 직전에 수량과 실제 파일을 다시 대조한다.
 
-## 2. 후보 검증과 증거
+## 2. 12월 11일 후보 검증과 증거
 
 기준 `256b45b`와 통합 커밋 `7954c3f`에서 [Full QA](https://github.com/snsrkarhskfdk/reballlostball/actions/runs/48767027306)와 [Data API grants](https://github.com/snsrkarhskfdk/reballlostball/actions/runs/48767027308) 두 검사의 성공을 확인했다. 이후 미리보기의 운영 주소 자동 연결을 차단했다. 아래는 이번 후보의 로컬 결과다. 최신 원격 판정은 상단 PR 검사에서 SHA별로 확인한다.
 
@@ -46,10 +46,10 @@
 
 1. [비용·계정 이관 계획](MIGRATE_PROD_DB_ORG_PLAN_20261211_KO.md)을 협의하고 격리 TEST 활성화 또는 대체 대상 승인을 받는다. 운영 데이터를 복사하지 않는다.
 2. [전환·복원 절차](CUTOVER_AND_ROLLBACK_PLAN_20261211_KO.md)에 따라 격리 검증, EFS 복구 실습, 새 백업, 비공개 Edge 복구본 및 Storage 확인을 마친다. 판매자와 토스 양쪽 내역을 대조한다. 고객 정보와 비밀값은 채팅·외부 CI·Git에 남기지 않는다.
-3. 승인된 시간에만 동결·전환한다. 적용 전에는 기존 사전점검, 적용 후 크론 활성화 전에는 [전환 검사](tools/VERIFY_CUTOVER.sql), 활성화 후에는 [재조정 감시](tools/RECONCILE_MONITOR.sql)를 사용한다. 실패·불명·누락은 중단 조건이다.
+3. 승인된 시간에만 동결·전환한다. 적용 전에는 기존 사전점검, 적용 후 크론 활성화 전에는 [전환 검사](tools/VERIFY_CUTOVER.sql)와 [메타데이터 검사](tools/VERIFY_CUTOVER_METADATA.sql) 모두, 활성화 후에는 [재조정 감시](tools/RECONCILE_MONITOR.sql)를 사용한다. 실패·불명·누락은 중단 조건이다.
 4. 실제 거래 확인과 판매자 실습까지 끝난 뒤 이 문서에 비식별 결과와 정확한 배포 SHA를 갱신한다. 재개 시 원격 HEAD와 실행 중인 CI를 확인하고 동일 검사를 중복 기동하지 않는다. 이전 미게시 변경은 최신 파일과 대조하고 강제로 덮어쓰지 않는다.
 
-## 4. 독립 검증 기록 (Claude, 2026-12-12)
+## 4. 독립 검증 이력 (Claude, 2026-12-12, e5031a9 기준)
 
 기준 원격 `fa79cc2`(Full QA·Data API grants 성공)에 검증된 변경 3개를 더했다. 브랜치 `audit/final-payment-isolation-closure`는 병합하지 않고 파일 2개와 패치 1개만 검토해 가져왔다. 로컬에만 있던 이전 보드 커밋 `7769fe6`은 push하지 않고 로컬 백업 브랜치에 남겼다. 그 내용 중 아직 유효한 것은 이 절로 옮겼다. 강제 push는 없다.
 
@@ -63,9 +63,29 @@
 
 **원격 CI 첫 결과(`2527939`)**: Full QA 성공, **Data API grants 실패.** 원인은 변조 픽스처의 안전 가드가 서버 주소를 127.0.0.1/::1로만 허용한 것이다. CI는 `postgres:17.6` 서비스 컨테이너를 쓰므로 서버가 보는 주소는 172.x 컨테이너 주소여서 가드가 거부했다(가드 메시지 `Refusing non-synthetic or non-loopback database`). 로컬 일회용 서버(127.0.0.1)에서는 보이지 않던 환경 차이다. 가드를 172.16/12까지 넓히고(10.x·공인 주소는 계속 거부), 거부 메시지에 항목별 참/거짓을 넣었다. 운영 DB 차단은 확장·크론 대역·빈 DB·DB 이름 검사가 계속 맡는다. 로컬 재실행 73건 통과. **수정본 `cab5635`의 원격 CI: Full QA 성공, Data API grants 성공**(GitHub Actions 실행 기록으로 확인). 이후 SHA는 문서만 바뀐 것이므로 상단 PR 검사에서 SHA별로 다시 확인한다.
 
-신규 발견(모두 출시 차단 아님, 수정하지 않음):
+당시 잔여 항목은 5절에서 보완했다.
 - **P3 검증 공백**: `ALTER ROLE service_role SET session_replication_role='replica'`는 새 세션에 실제 적용되지만(일회용 DB에서 확인), 운영자 세션에서 도는 메타데이터 검증은 이를 통과시킨다. `pg_db_role_setting` 확인을 추가하려면 검사 수(24)를 쓰는 픽스처도 함께 바꿔야 한다.
 - **P3 오류 표시**: 리뷰 대기 중인 취소를 다시 요청하면 DB가 `RBREV`를 내는데 Edge는 `RBENV`만 409로 매핑해 422 일반 문구가 나간다. 환불은 중복되지 않는다.
 - **P3 패치 보강 후보**: TLS 패치는 CA 파일이 비어 있지 않은지만 본다. 영수증에 CA 지문(sha256)을 남기면 대시보드의 지문과 대조할 수 있다.
 
 변경하지 않은 것: 운영 DB·Edge·프런트, 기존 주문 분류, 요금제·계정, 결제·환불, SL자재. 새 백업과 격리 환경 복원, 서울 리전·토스 실증, 호스팅 TEST 재생은 승인·DB 비밀번호·TEST 활성화가 필요해 미실행이다.
+
+<a id="final-checks"></a>
+
+## 5. 12월 12일 추가 검증
+
+[기준 커밋 e5031a9](https://github.com/snsrkarhskfdk/reballlostball/commit/e5031a93df99eb57f953e1598091d5a7db70f052)에서 [Full QA](https://github.com/snsrkarhskfdk/reballlostball/actions/runs/48828013380)와 [Data API grants](https://github.com/snsrkarhskfdk/reballlostball/actions/runs/48828013328)의 성공을 확인했다. 이 절의 추가 변경은 원격 [PR 검사](https://github.com/snsrkarhskfdk/reballlostball/pull/37/checks)에서 최신 SHA와 두 워크플로의 결과를 함께 확인한다. 이전 SHA 결과를 승계하지 않는다.
+
+| 구분 | 이번 로컬 검증 결과 |
+|---|---|
+| 격리 DB | 일회용 PostgreSQL 17.6에서 기존 정상 24건과 변조 10건을 확인했다. 로그인 기본값 검사를 추가해 정상 25건, 변조 14건을 통과했다. 4건은 역할·DB·해당 DB의 역할·함수별 복제 설정 변경이다. 매번 세이브포인트를 되돌리고 바깥 트랜잭션 롤백 뒤에도 정상 25건을 확인했다. |
+| 재생 안전성 | 기존 하네스 73개 검사 통과. 클라이언트는 루프백만 허용한다. Docker 브리지 예외를 이 저장소의 GitHub Actions 격리 DB로 한정했다. 설정을 바꾸는 URL과 합성 테이블이 있는 로컬 DB 모두 초기화 전에 거부했다. 운영과 기존 DB에서는 실행하지 않는다. |
+| 관리자·개인정보 | 관리자 주문 보조 조회에서 이전 결제수단이 최신 항목을 덮는 현상을 재현했다. 주문별 최신 결제와 권한별 메모만 가져온다. 회원 관리·가입 메일·주문·반품 권한을 검토하고 합성 세션으로 접근 거부를 확인했다. |
+| 결제·재조정 | 같은 취소 요청의 재전송과 불완전한 응답으로 인한 잘못된 환불 확정 가능성을 재현하고 차단했다. 수동 검토와 진행 중 중복 요청은 409로 안내한다. 웹훅은 조회 전후 환경을 검증하고 상태·금액·잔액·취소 내역이 모순되면 처리하지 않는다. 일회성 서울 요청과 임대 기반 재시도는 합성 검증이다. |
+| 코드·계약 | Deno 17개 타입 검사, Deno 36건, 계약 66건, 미리보기·출시 설정 14건, lint 통과. PostgreSQL에서 Edge 호출 53곳과 RPC 36개를 대조했다. 변경된 후보 소스 지문 10개를 갱신하고 기존 운영 원본 지문은 보존했다. |
+| R07 | 원본 TLS 패치를 이전 후보에 적용해 통합본과 일치함을 확인했다. PostgreSQL 17.6과 libpq 17.12로 합성 CA 정상 연결과 읽기 전용 설정을 확인했다. 잘못된 CA·호스트, 누락·손상 파일, TLS 미지원 서버는 모두 거부됐다. PowerShell 7.4.19에서 CA 검증 함수만 분리해 정상 2건·거부 9건을 확인했다. 비밀번호 입력 전 검사와 백업 동안의 파일 잠금, 비공개 영수증의 CA 지문을 추가했다. |
+| 복구 자료 | Edge 복구 디렉터리의 실제 경로와 저장소 경계, 별칭 및 공유 파일을 합성 파일로 검사했다. security가 누락된 이관 지문은 양쪽이 같아도 종료 코드 2로 거부한다. 세부 명령은 3절의 전환·이관 계획을 따른다. |
+
+판매자 매뉴얼에서 전액 취소 확인창에는 금액 숫자가 표시되지 않음을 실제 관리자 코드와 대조했다. 주문번호와 남은 금액을 먼저 대조한다. 판매자 실습은 미실행이다.
+
+운영 상태 변경 없음. 최신 운영 백업·EFS 복구와 운영 인증서 대조, 격리 서버 배포, 실제 응답 리전과 토스 처리 확인, 기존 거래 대조, PG 승인 및 LIVE 전환은 남아 있다. 새 스케줄은 자동 활성화되지 않는다. 승인된 단발 검증 전에는 활성화하지 않는다.

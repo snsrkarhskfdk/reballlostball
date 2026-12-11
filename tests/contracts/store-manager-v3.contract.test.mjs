@@ -121,7 +121,8 @@ test("payment-only operators receive financial order fields without customer shi
   assert.match(adminConsole, /const safeOrderSelect = "id,order_no,status,payment_status,payment_method,payment_provider,payment_environment,subtotal_krw,shipping_krw,discount_krw,refund_amount,total_krw,created_at,updated_at"/);
   assert.match(adminConsole, /select: canOrderPii \? fullOrderSelect : safeOrderSelect/);
   assert.match(adminConsole, /piiRedacted: !canOrderPii/);
-  assert.match(adminConsole, /canOrderPii\s*\? serviceSelect<AnyRow\[\]>/);
+  assert.match(adminConsole, /canOrderPii && orderIds\.length\s*\? rpc<AnyRow\[\]>\("admin_order_notes_page_v1"/);
+  assert.match(adminConsole, /admin_order_latest_payments_v1", \{ p_order_ids: orderIds \}/);
   assert.match(adminConsole, /requireAny\(roles, ORDER_PII_ROLES, "주문 메모를 남길 권한이 없습니다\."\)/);
   const returnsStart = extraEdge.indexOf("async function returnsView");
   const returnsEnd = extraEdge.indexOf("async function inquiriesView", returnsStart);

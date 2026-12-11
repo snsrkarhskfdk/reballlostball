@@ -28,6 +28,35 @@ $psql = Join-Path $PgBin 'psql.exe'
 foreach ($name in 'PGHOSTADDR','PGSERVICE','PGOPTIONS','PGPASSWORD','PGSSLMODE','PGGSSENCMODE','PGSSLROOTCERT') {
   if (Test-Path "Env:$name") { throw "Open a fresh PowerShell without $name" }
 }
+# Offline syntax, validity and CA purpose checks only. The authenticated source
+# establishes provenance. libpq verify-full checks the server chain and hostname.
+function Get-R07CaFileHash {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $pem = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
+  $pattern = '(?m)^-----BEGIN CERTIFICATE-----[ \t]*\r?\n([a-zA-Z0-9+/=\r\n \t]+)\r?\n-----END CERTIFICATE-----[ \t]*\r?$'
+  $blocks = [regex]::Matches($pem, $pattern)
+  if ($blocks.Count -eq 0 -or -not [string]::IsNullOrWhiteSpace([regex]::Replace($pem, $pattern, ''))) {
+    throw 'Expected a PEM file containing only CA certificates'
+  }
+  $now = [DateTime]::UtcNow
+  foreach ($block in $blocks) {
+    $der = [Convert]::FromBase64String($block.Groups[1].Value)
+    if ([Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($der) -ne
+        [Security.Cryptography.X509Certificates.X509ContentType]::Cert) { throw 'Expected an X.509 certificate' }
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($der)
+    try {
+      $constraints = $cert.Extensions['2.5.29.19']
+      $usage = $cert.Extensions['2.5.29.15']
+      if ($cert.RawData.Length -ne $der.Length -or -not $constraints.CertificateAuthority -or
+          ($usage -and -not ($usage.KeyUsages -band [Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign)) -or
+          $cert.NotBefore.ToUniversalTime() -gt $now -or $cert.NotAfter.ToUniversalTime() -lt $now) {
+        throw 'Each certificate must be a currently valid signing CA'
+      }
+    } finally { $cert.Dispose() }
+  }
+  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
 function Assert-PrivateEfs([string]$Path) {
   $item = Get-Item -LiteralPath $Path -Force
   if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -85,8 +114,12 @@ $caDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($SslRootCert))
 if ($caDrive.DriveType -ne 'Fixed') { throw 'Local fixed disk CA certificate required' }
 $ca = Get-Item -LiteralPath $SslRootCert -Force
 if ($ca.PSIsContainer -or ($ca.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ca.Length -eq 0) { throw 'Valid local CA certificate file required' }
-$secure = Read-Host -AsSecureString '운영 DB 비밀번호 (입력 내용은 화면에 표시되지 않습니다)'
+# Hold the CA file open without write/delete sharing until both clients finish.
+$secure = $null
+$caLock = [IO.File]::Open($SslRootCert, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
+  $caFileHash = Get-R07CaFileHash -Path $SslRootCert
+  $secure = Read-Host -AsSecureString '운영 DB 비밀번호 (입력 내용은 화면에 표시되지 않습니다)'
   if (-not $secure -or $secure.Length -eq 0) { throw 'Password required' }
   $env:PGSSLMODE = 'verify-full'
   $env:PGSSLROOTCERT = $SslRootCert
@@ -108,6 +141,7 @@ try {
 } finally {
   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
   Remove-Item Env:PGSSLMODE, Env:PGGSSENCMODE, Env:PGOPTIONS, Env:PGSSLROOTCERT -ErrorAction SilentlyContinue
+  $caLock.Dispose()
   if ($secure) { $secure.Dispose() }
 }
 
@@ -126,6 +160,7 @@ if ($LASTEXITCODE -ne 0 -or $entries -lt 5) { throw 'Archive TOC verification fa
   efs_recovery = 'NOT_VERIFIED: same-user access only. Verify independent key recovery separately.'
   storage = 'Local NTFS, EFS-encrypted folder, current-user-only ACL'
   tls_client_mode = 'verify-full'
+  tls_ca_file_sha256 = $caFileHash
   production_changed = $false
 } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -LiteralPath $receipt
 Assert-PrivateEfs $receipt

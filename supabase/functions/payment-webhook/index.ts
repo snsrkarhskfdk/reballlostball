@@ -1,5 +1,6 @@
 import {
   HttpError,
+  ProviderError,
   cleanString,
   safeIsoDate,
   sha256Hex,
@@ -70,10 +71,13 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(400, "INVALID_WEBHOOK", "Webhook order identity is invalid");
     }
     keyEnvironment = paymentKeyEnvironment();
-    await rpc("assert_order_payment_environment_v1", {
+    const initialEnvironment = await rpc<string>("assert_order_payment_environment_v1", {
       p_order_no: orderNo,
       p_key_environment: keyEnvironment,
     });
+    if (initialEnvironment !== keyEnvironment) {
+      throw new HttpError(503, "WEBHOOK_ENVIRONMENT_UNVERIFIED", "Webhook order environment is unavailable");
+    }
 
     // General payment webhooks do not carry a payment HMAC signature. Re-query Toss
     // with the server secret and use that authoritative object.
@@ -98,10 +102,13 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(422, "UNSUPPORTED_PAYMENT_STATUS", "Unsupported payment status");
     }
     // Recheck after the remote read, before claiming or applying a payment event.
-    await rpc("assert_order_payment_environment_v1", {
+    const currentEnvironment = await rpc<string>("assert_order_payment_environment_v1", {
       p_order_no: orderNo,
       p_key_environment: keyEnvironment,
     });
+    if (currentEnvironment !== keyEnvironment) {
+      throw new HttpError(503, "WEBHOOK_ENVIRONMENT_UNVERIFIED", "Webhook order environment is unavailable");
+    }
     const secretHash = authoritative.secret ? await sha256Hex(authoritative.secret) : null;
     const transmissionId = cleanString(req.headers.get("tosspayments-webhook-transmission-id"), 240);
     const dedupeKey = transmissionId
@@ -148,6 +155,9 @@ Deno.serve(async (req: Request) => {
         p_event_id: eventId,
         p_error_code: error instanceof HttpError ? error.code : "WEBHOOK_PROCESSING_FAILED",
       }).catch(() => undefined);
+    }
+    if (error instanceof ProviderError) {
+      return publicErrorResponse(req, new HttpError(502, "WEBHOOK_PROVIDER_UNVERIFIED", "Webhook verification is unavailable"));
     }
     if (!(error instanceof HttpError)) safeLog("payment-webhook", req, "UNEXPECTED_ERROR");
     return publicErrorResponse(req, error, "Webhook processing failed");

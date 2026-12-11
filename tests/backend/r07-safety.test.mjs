@@ -38,3 +38,14 @@ test("R07 cannot pass on restore errors, warnings, failed stop or cleanup", () =
   assert.match(restore, /\$pass = \$checksMatch -and \$deleted -and -not \$needsReview/);
   assert.match(restore, /MANUAL_REVIEW_REQUIRED[\s\S]*if \(-not \$pass\) \{ throw/);
 });
+
+test("R07 checks the locked CA before password collection and never downgrades TLS", () => {
+  assert.match(exporter, /\[Parameter\(Mandatory = \$true\)\]\[string\]\$SslRootCert/);
+  assert.match(exporter, /'PGSSLROOTCERT'[\s\S]*Open a fresh PowerShell/);
+  assert.match(exporter, /\$caLock = .*\[IO\.FileShare\]::Read\)\ntry \{\n  \$caFileHash = Get-R07CaFileHash -Path \$SslRootCert\n  \$secure = Read-Host/);
+  assert.equal(exporter.match(/Read-Host/g)?.length, 1);
+  assert.match(exporter, /\$env:PGSSLMODE = 'verify-full'\n  \$env:PGSSLROOTCERT = \$SslRootCert\n  \$env:PGGSSENCMODE = 'disable'/);
+  assert.equal(exporter.match(/\$env:PGSSLMODE\s*=/gi)?.length, 1);
+  assert.match(exporter, /finally \{\n  Remove-Item Env:PGPASSWORD.*\n  Remove-Item .*Env:PGSSLROOTCERT.*\n  \$caLock.Dispose\(\)/);
+  assert.match(exporter, /tls_ca_file_sha256 = \$caFileHash/);
+});

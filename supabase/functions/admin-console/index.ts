@@ -123,11 +123,16 @@ async function ordersView(roles: Role[]): Promise<AnyRow> {
     order: "created_at.desc",
     limit: "250",
   });
-  const [orders, payments, noteEvents] = await Promise.all([
-    serviceSelect<AnyRow[]>(`/rest/v1/orders?${orderParams}`),
-    serviceSelect<AnyRow[]>(`/rest/v1/payments?select=order_id,provider,method,status,requested_amount,approved_amount,canceled_amount,approved_at,canceled_at,reconcile_attempts,last_reconcile_error,transaction_id,approval_no&order=created_at.desc&limit=400`),
-    canOrderPii
-      ? serviceSelect<AnyRow[]>(`/rest/v1/order_events?select=order_id,event_type,payload_json,actor_user_id,created_at&event_type=eq.admin_note&order=created_at.desc&limit=500`)
+  const orders = await serviceSelect<AnyRow[]>(`/rest/v1/orders?${orderParams}`);
+  const orderIds = orders.map((order) => String(order.id || "")).filter((id) => UUID_PATTERN.test(id));
+  // Use the same scoped RPCs as the paged view. A global time window can hide
+  // a payment or let an older attempt replace the latest refund method.
+  const [payments, noteEvents] = await Promise.all([
+    orderIds.length
+      ? rpc<AnyRow[]>("admin_order_latest_payments_v1", { p_order_ids: orderIds })
+      : Promise.resolve([]),
+    canOrderPii && orderIds.length
+      ? rpc<AnyRow[]>("admin_order_notes_page_v1", { p_order_ids: orderIds, p_limit_per_order: 5 })
       : Promise.resolve([]),
   ]);
   const paymentMap = new Map(payments.map((payment) => {

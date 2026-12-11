@@ -29,7 +29,10 @@ try {
   if (process.argv.length !== 4) throw new Error("usage");
   const [a,b] = [load(process.argv[2]),load(process.argv[3])];
   if (!valid(a) || !valid(b)) throw new Error("schema");
-  if (!a.security || !b.security) console.error("LEGACY_FINGERPRINT: recapture both sides before cutover");
+  if (!a.security || !b.security) {
+    console.error("LEGACY_FINGERPRINT: recapture both sides before cutover");
+    process.exit(2);
+  }
   const changed = [...new Set([...Object.keys(a),...Object.keys(b)])].filter(k => JSON.stringify(canonical(a[k])) !== JSON.stringify(canonical(b[k])));
   console.log(changed.length ? "DIFF: " + changed.join(", ") : "IDENTICAL");
   process.exitCode = changed.length ? 1 : 0;

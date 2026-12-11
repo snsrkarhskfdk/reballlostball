@@ -17,7 +17,7 @@ test("transfer gate compares security, refuses ambiguous and incomplete inputs, 
     writeFileSync(before, "\uFEFF" + JSON.stringify([{ fp }]));
     for (const [candidate, expected] of [
       [fp,0], [{fingerprint: fp},0], [{fp},0], [{...fp,security:{...digest,count:2}},1],
-      [{...fp,auth_users_count:0},1], [{...fp,security:undefined},1],
+      [{...fp,auth_users_count:0},1], [{...fp,security:undefined},2],
       [{...fp,cron:{}},2], [{...fp, security:{}},2], [{...fp,orders:1},2], [{...fp,row_counts:{}},2],
       [{fp,fingerprint:fp},2], [null,2], [[],2], [[{fp},{fp}],2], [{},2],
     ]) {
@@ -25,6 +25,16 @@ test("transfer gate compares security, refuses ambiguous and incomplete inputs, 
       const r = spawnSync(process.execPath, ["docs/operations/release-control/tools/compare_fingerprint.mjs", before, after], {encoding:"utf8"});
       assert.equal(r.status, expected);
       assert.doesNotMatch(r.stdout+r.stderr, /fixture-only-private|ffffffff/);
+    }
+    const legacy = { ...fp, security: undefined };
+    for (const [left, right] of [[legacy, legacy], [fp, legacy], [legacy, fp]]) {
+      writeFileSync(before, JSON.stringify(left));
+      writeFileSync(after, JSON.stringify(right));
+      const r = spawnSync(process.execPath, ["docs/operations/release-control/tools/compare_fingerprint.mjs", before, after], {encoding:"utf8"});
+      assert.equal(r.status, 2);
+      assert.equal(r.stdout, "");
+      assert.match(r.stderr, /LEGACY_FINGERPRINT/);
+      assert.doesNotMatch(r.stderr, /fixture-only-private|ffffffff/);
     }
   } finally { rmSync(dir, {recursive:true,force:true}); }
 });

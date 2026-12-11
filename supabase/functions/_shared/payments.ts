@@ -243,6 +243,7 @@ class MockPaymentProvider implements PaymentProvider {
     return {
       paymentKey: input.paymentKey,
       status: "CANCELED",
+      totalAmount: input.cancelAmount,
       cancels: [{ cancelAmount: input.cancelAmount || 0, cancelReason: input.cancelReason }],
     };
   }
@@ -275,7 +276,10 @@ export function normalizedProviderResult(payment: ProviderPayment): {
   const virtual = payment.virtualAccount && typeof payment.virtualAccount === "object"
     ? payment.virtualAccount as Record<string, unknown> : {};
   const totalAmount = Number(payment.totalAmount ?? payment.amount);
-  const balanceAmount = Number(payment.balanceAmount);
+  const status = providerStatus(payment.status);
+  // Only an actual numeric zero proves a zero remaining balance. Coercing
+  // null, false or an empty string to zero can falsely settle a full refund.
+  const balanceAmount = typeof payment.balanceAmount === "number" ? payment.balanceAmount : NaN;
   const cancels = Array.isArray(payment.cancels) ? payment.cancels : [];
   const cancellationSum = cancels.reduce((sum, entry) => {
     const row = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
@@ -285,8 +289,26 @@ export function normalizedProviderResult(payment: ProviderPayment): {
   const balanceDerived = Number.isSafeInteger(totalAmount) && Number.isSafeInteger(balanceAmount)
     ? Math.max(0, totalAmount - balanceAmount)
     : 0;
+  if (status === "CANCELED" || status === "PARTIAL_CANCELED") {
+    const invalidBalance = payment.balanceAmount !== undefined &&
+      (!Number.isSafeInteger(balanceAmount) || balanceAmount < 0 || balanceAmount > totalAmount);
+    const invalidLedger = (payment.cancels != null && !Array.isArray(payment.cancels)) || cancels.some(entry =>
+      !Number.isSafeInteger(entry?.cancelAmount) || entry.cancelAmount <= 0
+      || (entry.cancelStatus != null && entry.cancelStatus !== "DONE"));
+    const inconsistent = cancels.length > 0 && Number.isSafeInteger(balanceAmount)
+      && cancellationSum !== balanceDerived;
+    // Never take the larger of contradictory ledger and balance evidence.
+    // Preserve uncertainty for the caller's retry or manual-review path.
+    const cumulative = cancels.length ? cancellationSum : balanceDerived;
+    const invalidStatus = !Number.isSafeInteger(totalAmount) || totalAmount <= 0
+      || !Number.isSafeInteger(cumulative) || cumulative <= 0
+      || (status === "CANCELED" ? cumulative !== totalAmount : cumulative >= totalAmount);
+    if (invalidBalance || invalidLedger || inconsistent || invalidStatus) {
+      throw new ProviderError(502, "CANCEL_LEDGER_MISMATCH", "Cancellation ledger requires verification", false);
+    }
+  }
   return {
-    status: providerStatus(payment.status),
+    status,
     paymentKey: cleanString(payment.paymentKey, 200),
     orderId: cleanString(payment.orderId, 64),
     amount: Number(payment.totalAmount ?? payment.balanceAmount ?? payment.amount),

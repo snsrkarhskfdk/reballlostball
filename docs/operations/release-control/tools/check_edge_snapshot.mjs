@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, lstatSync } from "node:fs";
-import { resolve, join, posix, relative } from "node:path";
+import { readFileSync, readdirSync, lstatSync, realpathSync } from "node:fs";
+import { resolve, join, posix, relative, isAbsolute, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 const hash = data => createHash("sha256").update(data).digest("hex");
 const read = p => readFileSync(p, "utf8");
@@ -33,9 +33,16 @@ function bundle(slug, load) {
 function main() {
   assert([3,4].includes(process.argv.length));
   const folder = resolve(process.argv[2]);
-  assert(!lstatSync(folder).isSymbolicLink());
-  const outside = relative(process.cwd(),folder);
-  assert(outside.startsWith("..") || resolve(outside) === outside, "Keep private snapshots outside checkout");
+  // Compare actual path components. "..private" is not the parent. A junction
+  // or symlink in a parent may also point an external path into the checkout.
+  const outside = (checkout, target) => {
+    const path = relative(checkout, target);
+    return path === ".." || path.startsWith(".." + sep) || isAbsolute(path);
+  };
+  const info = lstatSync(folder);
+  assert(info.isDirectory() && !info.isSymbolicLink());
+  assert(outside(process.cwd(), folder) && outside(realpathSync.native(process.cwd()), realpathSync.native(folder)),
+    "Keep private snapshots outside checkout");
   const config = [...read("supabase/config.toml").matchAll(/^\[functions\.([a-z-]+)\]\s+verify_jwt\s*=\s*(false|true)/gm)];
   const candidate = new Set(config.map(m=>m[1]));
   assert.equal(candidate.size,17);
@@ -46,7 +53,8 @@ function main() {
   const records = {};
   for (const slug of slugs) {
     const file = join(folder,slug+".json");
-    assert(lstatSync(file).isFile());
+    const fileInfo = lstatSync(file);
+    assert(fileInfo.isFile() && fileInfo.nlink === 1, "Regular unshared snapshot files only");
     const fn = JSON.parse(read(file).replace(/^\uFEFF/,""));
     const bundleHash = fn.ezbr_sha256 ?? fn.hash;
     assert(fn.slug===slug && fn.verify_jwt===false && Number.isInteger(fn.version) && fn.version>0);

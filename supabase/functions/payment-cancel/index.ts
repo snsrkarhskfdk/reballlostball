@@ -81,8 +81,15 @@ Deno.serve(async (req: Request) => {
       ].includes(field)));
       return jsonResponse(req, { order, duplicate: true, canceled: true });
     }
-    if (claim.duplicate === true && !new Set(["started", "in_progress", "unknown"]).has(String(claim.attemptStatus))) {
-      throw new HttpError(409, "CANCELLATION_REVIEW_REQUIRED", "기존 취소 처리 결과를 고객센터에 확인해 주세요.");
+    if (claim.duplicate === true) {
+      if (!new Set(["started", "in_progress", "unknown"]).has(String(claim.attemptStatus))) {
+        throw new HttpError(409, "CANCELLATION_REVIEW_REQUIRED", "기존 취소 처리 결과를 고객센터에 확인해 주세요.");
+      }
+      // Only the leased reconciler can retry an uncertain provider operation.
+      // Local-only cancellations have no external side effect and can resume here.
+      if (claim.localOnly !== true) {
+        throw new HttpError(409, "ORDER_CANCELLATION_PENDING", "취소 처리 중입니다. 다시 요청하지 말고 주문 상태를 확인해 주세요.");
+      }
     }
     const cancelAmount = Number(claim.cancelAmount) || 0;
     const canceledAmountBefore = Number(claim.canceledAmountBefore) || 0;
@@ -152,6 +159,10 @@ Deno.serve(async (req: Request) => {
     });
     return jsonResponse(req, { order, canceled: true });
   } catch (error) {
+    if (error instanceof HttpError && error.code === "RBREV") {
+      return publicErrorResponse(req, new HttpError(409, "CANCELLATION_REVIEW_REQUIRED",
+        "기존 취소 처리 결과를 고객센터에 확인해 주세요."));
+    }
     if (!(error instanceof HttpError || error instanceof ProviderError)) safeLog("payment-cancel", req, "UNEXPECTED_ERROR");
     return publicErrorResponse(req, error, "결제 취소 요청을 처리하지 못했습니다.");
   }

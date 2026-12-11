@@ -11,7 +11,15 @@ if (!target) throw new Error('Set REBALL_GRANTS_TEST_URL to a NEW local reball_g
 const url = new URL(target);
 assert(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), 'Loopback PostgreSQL only');
 assert(/^\/reball_grants_[a-z0-9_]+$/.test(url.pathname), 'Isolated database name required');
+// A URI query can override the parsed host in libpq-compatible clients. Reject
+// overrides before opening a connection and check the server before bootstrap.
+assert(['postgres:', 'postgresql:'].includes(url.protocol) && !url.search && !url.hash, 'Plain PostgreSQL URL only');
 const client = new pg.Client({ connectionString: target });
+const params = client.connectionParameters;
+assert(['127.0.0.1', 'localhost', '::1', '[::1]'].includes(params.host) && params.database === url.pathname.slice(1),
+  'Expected loopback grants database');
+const ciContainer = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY === 'snsrkarhskfdk/reballlostball'
+  && params.database === 'reball_grants_ci' && params.host === '127.0.0.1';
 await client.connect();
 let checks = 0;
 async function check(label, sql, expected) {
@@ -36,8 +44,17 @@ async function actor(role, uid = '') {
   await client.query(`set role ${role}`);
 }
 try {
-  const { rows: existing } = await client.query("select count(*)::int n from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname in ('public','auth','private') and c.relkind in ('r','v','S')");
-  assert.equal(existing[0].n, 0, 'Refusing to replay migrations into a populated database');
+  const { rows: [guard] } = await client.query(`
+    select current_database()=$1 and current_setting('is_superuser')='on'
+      and (inet_server_addr() << '127.0.0.0/8'::inet or inet_server_addr()='::1'::inet
+        or ($2::boolean and inet_server_addr() << '172.16.0.0/12'::inet))
+      and not exists (select 1 from pg_extension where extname <> 'plpgsql')
+      and not exists (select 1 from pg_roles where rolname in ('anon','authenticated','service_role','authenticator'))
+      and not exists (select 1 from pg_namespace where nspname !~ '^pg_' and nspname not in ('public','information_schema'))
+      and not exists (select 1 from pg_class where relnamespace='public'::regnamespace)
+      and not exists (select 1 from pg_proc where pronamespace='public'::regnamespace)
+      as pristine`, [params.database, ciContainer]);
+  assert.equal(guard.pristine, true, 'Refusing non-local, shared or populated database before bootstrap');
   await client.query(await readFile('tests/db/data-api-grants/bootstrap.sql', 'utf8'));
   const names = (await readdir('supabase/migrations')).filter(n => n.endsWith('.sql')).sort();
   const patches = names.filter(n => n.endsWith('_explicit_data_api_grants.sql'));
@@ -246,9 +263,9 @@ try {
   await client.query('reset role');
   const metadataProof = await readFile(ops + 'VERIFY_CUTOVER_METADATA.sql', 'utf8');
   const tampered = await runMetadataTamper(client, metadataProof, { isolatedReplay: true });
-  assert.equal(tampered.length, 10, 'all ten catalog tamper cases must be detected');
+  assert.equal(tampered.length, 14, 'all fourteen catalog tamper cases must be detected');
   checks++;
-  console.log(`PASS metadata verifier: clean 24/24 and ${tampered.length} catalog tamper cases detected, each rolled back`);
+  console.log(`PASS metadata verifier: clean 25/25 and ${tampered.length} catalog tamper cases detected, each rolled back`);
   const audit = await client.query(`select c.relname, c.relrowsecurity,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='anon') anon,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='authenticated') authenticated,

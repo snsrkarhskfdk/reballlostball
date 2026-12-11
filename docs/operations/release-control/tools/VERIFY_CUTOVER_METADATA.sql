@@ -1,4 +1,4 @@
--- Supplemental READ ONLY metadata gate for PR #37 source fa79cc254d2b99388e92ea5e57b049c3c504fe8d.
+-- Supplemental READ ONLY metadata gate for PR #37. Also check login defaults, not just the owner session.
 -- Use ONLY with canonical VERIFY_CUTOVER.sql after candidate migrations, before
 -- isolated probe and scheduler activation. Not a deployment/migration or permission change.
 -- A false/null result is STOP; do not rebaseline from the target.
@@ -52,10 +52,28 @@ with expected(ns,name) as (
   union all
   select 'current_session_origin', current_setting('session_replication_role',true)='origin'
   union all
+  -- A clean owner session can coexist with unsafe settings on a future login.
+  -- Cover database defaults, global role defaults, role-in-database overrides
+  -- and the connection roles used by PostgREST. Return no setting values.
+  select 'login_replication_origin', not exists (
+    select 1
+    from pg_catalog.pg_db_role_setting s
+    cross join lateral pg_catalog.pg_options_to_table(s.setconfig) opt
+    where s.setdatabase in (0, (select oid from pg_catalog.pg_database where datname=current_database()))
+      and (s.setrole=0 or s.setrole in (
+        select oid from pg_catalog.pg_roles where rolname in
+          ('postgres','authenticator','anon','authenticated','service_role',current_user,session_user)
+      ))
+      and lower(opt.option_name)='session_replication_role'
+      and lower(opt.option_value) is distinct from 'origin'
+  )
+  union all
   select 'fixed_search_path:'||e.ns||'.'||e.name,
     count(p.oid)=1 and coalesce(bool_and(
       exists (select 1 from pg_options_to_table(p.proconfig) o
-        where o.option_name='search_path' and o.option_value in ('','""'))),false)
+        where o.option_name='search_path' and o.option_value in ('','""'))
+      and not exists (select 1 from pg_options_to_table(p.proconfig) o
+        where lower(o.option_name)='session_replication_role' and lower(o.option_value)<>'origin')),false)
   from expected e left join pg_namespace n on n.nspname=e.ns
   left join pg_proc p on p.pronamespace=n.oid and p.proname=e.name
   group by e.ns,e.name

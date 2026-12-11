@@ -1382,6 +1382,65 @@ Deno.test("admin-shipping lets only the guarded RPC decide shippable environment
   }
 });
 
+Deno.test("admin console fallback scopes latest payments and private notes to authorized orders", async () => {
+  const id = "30000000-0000-4000-8000-000000000006";
+  const order = { id, order_no: "RB-SYNTHETIC", status: "paid", payment_environment: "LIVE" };
+  const current = { order_id: id, method: "virtual_account", status: "done", transaction_id: "finance-only" };
+  const note = { order_id: id, event_type: "admin_note", payload_json: { note: "support-only" } };
+  for (const role of ["customer", "inventory_manager", "payments_manager", "cs_manager", "store_manager", "owner_admin"]) {
+    const canPii = ["cs_manager", "store_manager", "owner_admin"].includes(role);
+    const canPay = ["payments_manager", "owner_admin"].includes(role);
+    const reads: string[] = [];
+    const responder = rpcOnlyResponder((name, body) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true };
+      if (name === "admin_order_latest_payments_v1") {
+        assertEqual(body, { p_order_ids: [id] }, "use only returned order IDs");
+        reads.push("payment");
+        return [current];
+      }
+      if (name === "admin_order_notes_page_v1") {
+        assertEqual(body, { p_order_ids: [id], p_limit_per_order: 5 }, "scope private notes");
+        reads.push("notes");
+        return [note];
+      }
+      throw new Error("Unexpected admin RPC");
+    }, (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/auth/v1/user") return jsonResult({ id: OWNER_ID });
+      if (url.pathname === "/rest/v1/user_roles") return jsonResult([{ role }]);
+      if (url.pathname === "/rest/v1/orders") {
+        const select = url.searchParams.get("select") || "";
+        for (const field of ["address_snapshot", "profile_id", "tracking_number", "order_items"]) {
+          assertEqual(select.includes(field), canPii, "operator query must respect PII scope");
+        }
+        reads.push("order");
+        return jsonResult([canPii ? { ...order, address_snapshot: { name: "support-only" } } : order]);
+      }
+      // Legacy unscoped reads presented the stale row from another attempt.
+      if (url.pathname === "/rest/v1/payments") return jsonResult([current, { order_id: id, method: "card" }]);
+      if (url.pathname === "/rest/v1/order_events") return jsonResult([note]);
+      throw new Error("Unexpected admin source");
+    });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(adminConsoleHandler, "admin-console?view=orders", {}, { authorization: "Bearer synthetic" }, "GET");
+      assertEqual(result.response.headers.get("cache-control"), "no-store", "no admin cache");
+      if (!canPii && !canPay) {
+        assertEqual(result.response.status, 403, role + " denied");
+        assertEqual(reads, [], "no data lookup on rejection");
+        return;
+      }
+      assertEqual(result.response.status, 200, role + " allowed");
+      const row = (result.payload.orders as Record<string, unknown>[])[0];
+      assertEqual((row.payment as Record<string, unknown>).method, "virtual_account", "latest payment only");
+      assertEqual(row.canCancel, canPay, "cancel permissions");
+      assertEqual(row.notes, canPii ? [note] : [], "note access");
+      assertEqual(JSON.stringify(row).includes("support-only"), canPii, "support data");
+      assertEqual(JSON.stringify(row).includes("finance-only"), canPay, "payment reference");
+      assertEqual(reads.sort(), canPii ? ["notes", "order", "payment"] : ["order", "payment"], "scoped reads");
+    }, LIVE_RUNTIME);
+  }
+});
+
 Deno.test("admin payloads label payment environment and exclude TEST/UNKNOWN from revenue, shipping and cancel", async () => {
   const orders = [
     { id: "30000000-0000-4000-8000-000000000001", order_no: "RB-LIVE-1", status: "paid", payment_environment: "LIVE", total_krw: 10_000 },
@@ -1511,6 +1570,42 @@ Deno.test("webhook rejects environment mismatch before provider GET or webhook m
   }, LIVE_RUNTIME);
 });
 
+Deno.test("webhook rechecks environment and authoritative cancellation evidence before recording an event", async () => {
+  const orderId = "RB-BOUND-001", paymentKey = "synthetic-key";
+  for (const scenario of ["empty", "unknown", "changed", "wrong-key", "wrong-order", "bad-ledger"]) {
+    let checks = 0, gets = 0, writes = 0;
+    const responder = rpcOnlyResponder((name) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true };
+      if (name === "assert_order_payment_environment_v1") {
+        checks++;
+        if (scenario === "empty") return null;
+        if (scenario === "unknown") return "UNKNOWN";
+        return scenario === "changed" && checks === 2 ? "TEST" : "LIVE";
+      }
+      writes++;
+      throw new Error("no webhook write allowed");
+    }, (request) => {
+      gets++;
+      assertEqual(request.method, "GET", "provider recheck is read-only");
+      return jsonResult({
+        orderId: scenario === "wrong-order" ? "RB-OTHER-001" : orderId,
+        paymentKey: scenario === "wrong-key" ? "other-key" : paymentKey,
+        totalAmount: 18000, status: "CANCELED", balanceAmount: 0,
+        cancels: [{ cancelAmount: scenario === "bad-ledger" ? 1000 : 18000 }],
+      });
+    });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(paymentWebhookHandler, "payment-webhook", {
+        eventType: "CANCEL_STATUS_CHANGED", data: { orderId, paymentKey },
+      });
+      assertEqual(result.response.status, scenario.startsWith("wrong-") ? 403 : scenario === "bad-ledger" ? 502 : 503, scenario);
+      assertEqual(gets, ["empty", "unknown"].includes(scenario) ? 0 : 1, scenario);
+      assertEqual(writes, 0, scenario);
+      assert(!JSON.stringify(result.payload).includes(paymentKey), "payment key must stay private");
+    }, LIVE_RUNTIME);
+  }
+});
+
 Deno.test("key-only webhook without local linkage retries without provider or database mutation", async () => {
   let unexpected = 0;
   const responder = async (request: Request) => {
@@ -1629,7 +1724,10 @@ Deno.test("direct cancellation never finalizes another order, key or amount from
   const paymentKey = "synthetic-binding-key";
   const base = { orderId: orderNo, paymentKey, totalAmount: 18000, status: "CANCELED", balanceAmount: 0 };
   for (const change of [{ orderId: "OTHER-ORDER" }, { paymentKey: "other" }, { totalAmount: 20000 },
-    { balanceAmount: 1000 }, {}]) {
+    { balanceAmount: 1000 }, { balanceAmount: null }, { balanceAmount: "" },
+    { balanceAmount: 1000, cancels: [{ cancelAmount: 18000 }] },
+    { balanceAmount: 0, cancels: [{ cancelAmount: 1000 }] },
+    { balanceAmount: 0, cancels: [{ cancelAmount: 18000, cancelStatus: "IN_PROGRESS" }] }, {}]) {
     const matched = Object.keys(change).length === 0;
     const outcomes: string[] = [];
     const keys: string[] = [];
@@ -1713,6 +1811,34 @@ Deno.test("reconciliation uses the same retry key, bounded backoff and manual re
       : scenario === "review" || scenario === "bad-ledger" ? "review" : 120], scenario);
   }
   assertEqual(providerKeys, Array(3).fill(job.cancelAttemptKey), "only consistent GET allows a stable-key retry");
+});
+
+Deno.test("pending cancellation replays and manual-review claims never re-submit a refund", async () => {
+  const input = { orderNo: "RB-REPLAY-001", reason: "synthetic cancellation", guestLookupToken: "synthetic-guest-token" };
+  for (const state of ["started", "in_progress", "unknown", "RBREV"]) {
+    let unexpected = 0;
+    const responder = rpcOnlyResponder((name) => {
+      if (name === "consume_edge_rate_limit_v1") return { allowed: true };
+      if (name === "claim_payment_cancellation_env_v1") {
+        if (state === "RBREV") return { status: 400, body: { code: "RBREV", message: "private review data" } };
+        return {
+          orderNo: input.orderNo, paymentEnvironment: "LIVE", status: "cancel_requested", duplicate: true,
+          attemptStatus: state, paymentKey: "private-payment-key", cancelAmount: 18000,
+          totalKrw: 18000, canceledAmountBefore: 0, localOnly: false,
+        };
+      }
+      unexpected++;
+      throw new Error("unexpected RPC");
+    }, () => { unexpected++; throw new Error("duplicate provider call"); });
+    await withEdgeMocks(responder, async () => {
+      const result = await invokeJson(paymentCancelHandler, "payment-cancel", input,
+        { "idempotency-key": "synthetic-replay-key-0001" });
+      assertEqual(unexpected, 0, "no secondary RPC or provider submission for " + state);
+      assertEqual(result.response.status, 409, state);
+      assertEqual(result.payload.code, state === "RBREV" ? "CANCELLATION_REVIEW_REQUIRED" : "ORDER_CANCELLATION_PENDING", state);
+      assert(!JSON.stringify(result.payload).includes("private"), "private claim details leaked");
+    }, LIVE_RUNTIME);
+  }
 });
 
 Deno.test("terminal cancellation replays stay private and never initiate another provider call", async () => {
@@ -1810,4 +1936,22 @@ Deno.test("hosted checkout, provider, cancel and shipping reject cloned credenti
       assertEqual(paymentKeyEnvironmentOrNull(), null, "wrong project cannot advertise cancellation");
     });
   }
+});
+
+Deno.test("all consumers require cancellation status to match numeric evidence", () => {
+  const base = { paymentKey: "synthetic", orderId: "DEMO-ONLY", totalAmount: 12000, status: "CANCELED" };
+  for (const payment of [
+    base, { ...base, balanceAmount: 1 }, { ...base, cancels: [{ cancelAmount: 13000 }] },
+    { ...base, status: "PARTIAL_CANCELED", balanceAmount: 0 },
+    { ...base, status: "PARTIAL_CANCELED", balanceAmount: 12000 },
+    { ...base, status: "PARTIAL_CANCELED", cancels: [{ cancelAmount: 0 }] },
+  ]) {
+    let rejected = false;
+    try { normalizedProviderResult(payment); } catch (e) {
+      rejected = e instanceof ProviderError && !e.definitive && e.code === "CANCEL_LEDGER_MISMATCH";
+    }
+    assert(rejected, "ambiguous cancellation must not reach an applying RPC");
+  }
+  assertEqual(normalizedProviderResult({ ...base, cancels: [{cancelAmount:12000, cancelStatus:"DONE"}] }).canceledAmount, 12000, "ledger alone");
+  assertEqual(normalizedProviderResult({ ...base, status:"PARTIAL_CANCELED", balanceAmount:5000 }).canceledAmount, 7000, "balance alone");
 });
