@@ -146,6 +146,13 @@ try {
   checks++;
   console.log('PASS rightful guest passes cancellation authorization (22023 at validation)');
   await client.query('rollback');
+  // Atomic provenance regression, isolated fresh loopback DB only, no provider calls.
+  await check('atomic create RPC service-only ACL', "select has_function_privilege('service_role','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') and not has_function_privilege('anon','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') and not has_function_privilege('authenticated','public.create_order_env_v1(uuid,text,text,jsonb,jsonb,public.payment_method,public.payment_provider,text,text)','EXECUTE') value", true);
+  await client.query('begin');
+  await client.query(await readFile('tests/db/data-api-grants/order-environment.sql', 'utf8'));
+  await client.query('rollback');
+  checks++;
+  console.log('PASS atomic order environment fixture (creation, retry, legacy UNKNOWN, audit failure rollback)');
   // Legacy installations retain their pre-existing grants. This is deliberately
   // not a revoke/hardening migration and must not silently change that contract.
   await client.query('begin');
