@@ -47,16 +47,16 @@ test("production build refuses missing Turnstile public config", () => {
   assert.throws(
     () => injectPublicConfig(html, {
       VERCEL_ENV: "production",
-      SUPABASE_URL: "https://example.supabase.co",
-      SUPABASE_PUBLISHABLE_KEY: "public",
+      SUPABASE_URL: "https://qbftalhhyfcndanrcwpy.supabase.co",
+      SUPABASE_PUBLISHABLE_KEY: "sb_publishable_synthetic",
     }),
     /Turnstile|CAPTCHA/
   );
 
   const output = injectPublicConfig(html, {
     VERCEL_ENV: "production",
-    SUPABASE_URL: "https://example.supabase.co",
-    SUPABASE_PUBLISHABLE_KEY: "public",
+    SUPABASE_URL: "https://qbftalhhyfcndanrcwpy.supabase.co",
+    SUPABASE_PUBLISHABLE_KEY: "sb_publishable_synthetic",
     AUTH_CAPTCHA_PROVIDER: "turnstile",
     AUTH_CAPTCHA_SITE_KEY: "site-key",
     TOSS_CLIENT_KEY: "live_ck_release-fixture",
