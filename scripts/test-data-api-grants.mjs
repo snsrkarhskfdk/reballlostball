@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import pg from 'pg';
+import { runMetadataTamper } from '../tests/db/data-api-grants/cutover-metadata-tamper.mjs';
 
 // Deliberately cannot target a hosted project or a normal application database.
 const target = process.env.REBALL_GRANTS_TEST_URL;
@@ -240,6 +241,14 @@ try {
   await client.query('rollback');
   console.log('PASS transfer security fingerprint detects altered function ACL');
   checks++;
+  // Supplemental catalog gate: guard trigger, column/constraint and function search_path drift.
+  // Runs only after the proof transaction above rolled back, on this fresh loopback database.
+  await client.query('reset role');
+  const metadataProof = await readFile(ops + 'VERIFY_CUTOVER_METADATA.sql', 'utf8');
+  const tampered = await runMetadataTamper(client, metadataProof, { isolatedReplay: true });
+  assert.equal(tampered.length, 10, 'all ten catalog tamper cases must be detected');
+  checks++;
+  console.log(`PASS metadata verifier: clean 24/24 and ${tampered.length} catalog tamper cases detected, each rolled back`);
   const audit = await client.query(`select c.relname, c.relrowsecurity,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='anon') anon,
     (select string_agg(p.privilege_type,',' order by p.privilege_type) from information_schema.role_table_grants p where p.table_schema='public' and p.table_name=c.relname and p.grantee='authenticated') authenticated,
