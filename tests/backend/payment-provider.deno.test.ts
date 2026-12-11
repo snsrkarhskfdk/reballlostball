@@ -1507,3 +1507,43 @@ Deno.test("key-only webhook without local linkage retries without provider or da
     assertEqual(unexpected, 0, "no provider or mutation");
   }, LIVE_RUNTIME);
 });
+
+
+Deno.test("isolated Toss credentials reject LIVE before provider construction", async () => {
+  for (const runtime of ["test", "local", "dev", "development", "production", "", "unexpected"]) {
+    const nonProduction = ["test", "local", "dev", "development"].includes(runtime);
+    const expected = nonProduction ? "test" : "live";
+    for (const secret of ["test_sk_fixture", "test_gsk_fixture", "live_sk_fixture", "live_gsk_fixture", "invalid", ""]) {
+      for (const client of ["test_ck_fixture", "test_gck_fixture", "live_ck_fixture", "live_gck_fixture", "invalid", ""]) {
+        await withEnvironment({
+          DENO_ENV: runtime, PAYMENT_PROVIDER: "toss_payments",
+          TOSS_SECRET_KEY: secret, TOSS_PAYMENTS_SECRET_KEY: null,
+          TOSS_PAYMENTS_CLIENT_KEY: client,
+        }, async () => {
+          const secretOK = new RegExp(`^${expected}_g?sk_`).test(secret);
+          const clientOK = new RegExp(`^${expected}_g?ck_`).test(client);
+          const result = (fn: () => unknown) => {
+            try { return fn(); } catch (error) { return (error as { code?: string }).code; }
+          };
+          await withFetchMock(() => { throw new Error("unexpected provider traffic"); }, async () => {
+            assertEqual(result(paymentKeyEnvironment), secretOK ? expected.toUpperCase() : "PAYMENT_CONFIG_MISSING", "environment boundary");
+            assertEqual(result(() => paymentProvider().name), secretOK ? "toss_payments" : "PAYMENT_CONFIG_MISSING", "provider constructor boundary");
+            assertEqual(paymentKeyEnvironmentOrNull(), secretOK ? expected.toUpperCase() : null, "read-only environment boundary");
+            assertEqual(result(tossClientKey), clientOK ? client : "PAYMENT_CONFIG_MISSING", "client boundary");
+          });
+        });
+      }
+    }
+  }
+  for (const [alias, expected] of [["test_sk_fixture", "TEST"], ["live_sk_fixture", "PAYMENT_CONFIG_MISSING"]]) {
+    await withEnvironment({
+      DENO_ENV: "test", PAYMENT_PROVIDER: "toss_payments",
+      TOSS_SECRET_KEY: null, TOSS_PAYMENTS_SECRET_KEY: alias,
+    }, () => {
+      let result: string;
+      try { result = paymentKeyEnvironment(); } catch (error) { result = (error as { code: string }).code; }
+      assertEqual(result, expected, "fallback secret must obey runtime boundary");
+      return Promise.resolve();
+    });
+  }
+});
