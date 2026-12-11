@@ -1,0 +1,37 @@
+{
+  "step": "Production frontend redeploy (REVIEW line) - statutory return-policy copy",
+  "approval": "User approved in chat 2026-12-11: '네, 배포' (PR #41 head to REVIEW production, frontend only, payment window kept)",
+  "executed_by": "Claude Code via Vercel MCP create_deployment",
+  "deployed": {
+    "deployment": "dpl_DYvsT1qPu6mfkwaTrEiZ8vEinDBd",
+    "commit": "e058d438b11412960b0e8947e38eaa2c3d491ae5",
+    "branch": "fix/reball-final-return-policy-20261211",
+    "target": "production",
+    "state": "READY",
+    "aliases": [
+      "reballlostball.com",
+      "www.reballlostball.com",
+      "reballlostball.vercel.app"
+    ]
+  },
+  "rollback": {
+    "previous_production": "dpl_14XKhES381Da1nxPmSVJcLjkp8nB",
+    "commit": "b87f396",
+    "note": "promote or redeploy this deployment to roll back; no DB or Edge change was made"
+  },
+  "qa_before": "Full QA success on exact head e058d438 (run 48617500286); Vercel preview check passed",
+  "live_verification": {
+    "app.js on reballlostball.com and www": "HTTP 200, 362516 bytes, new 3-month statutory sentence present (1), old 30-day-only sentence absent (0)",
+    "content.mjs": "new defectWindow text present",
+    "TEST payment label": "present in served app.js (2 matches)",
+    "home": "HTTP 200"
+  },
+  "not_done": [
+    "No Edge Function deploy",
+    "No migration",
+    "No order, payment or refund",
+    "No LIVE key change",
+    "Toss checkout window itself was not re-opened or re-tested in this step (no new TEST order created)"
+  ],
+  "secrets_in_this_receipt": false
+}
