@@ -36,7 +36,11 @@ export async function runMetadataTamper(client, proofSQL, { isolatedReplay = fal
   assert(/^reball_grants_[a-z0-9_]+$/.test(p.database || ''), 'Fresh grants database name required');
   assert(typeof proofSQL === 'string' && proofSQL.includes('as metadata_ready'), 'Exact supplemental verifier required');
   const guard = (await client.query(`select current_database() as db,
-    coalesce(host(inet_server_addr()) in ('127.0.0.1','::1'),false) as loopback,
+    -- The server sees its own address: loopback locally, a 172.16/12 bridge address when the
+    -- fresh database is a Docker service container published on the runner's 127.0.0.1.
+    -- A real project is still refused by the extension, cron-double and empty-database checks.
+    coalesce(inet_server_addr() << '127.0.0.0/8'::inet or inet_server_addr() = '::1'::inet
+      or inet_server_addr() << '172.16.0.0/12'::inet,false) as loopback,
     current_setting('is_superuser') = 'on' as local_superuser,
     not exists(select 1 from pg_extension where extname in ('pg_cron','pg_net','supabase_vault')) as inert,
     exists(select 1 from pg_proc f join pg_namespace n on n.oid=f.pronamespace
@@ -44,7 +48,9 @@ export async function runMetadataTamper(client, proofSQL, { isolatedReplay = fal
     not exists(select 1 from public.orders) as no_orders`)).rows[0];
   assert(guard && guard.db === p.database && guard.loopback === true &&
     guard.local_superuser === true && guard.inert === true && guard.cron_double === true && guard.no_orders === true,
-    'Refusing non-synthetic or non-loopback database');
+    'Refusing non-synthetic or non-loopback database ' + JSON.stringify({
+      name: guard?.db === p.database, loopback: guard?.loopback, superuser: guard?.local_superuser,
+      inert: guard?.inert, cronDouble: guard?.cron_double, noOrders: guard?.no_orders }));
   async function observe() {
     const { rows } = await client.query(proofSQL);
     assert.equal(rows.length, 1, 'One verifier result required');
