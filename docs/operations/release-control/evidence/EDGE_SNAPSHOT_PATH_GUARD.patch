@@ -1,0 +1,31 @@
+diff --git a/docs/operations/release-control/tools/check_edge_snapshot.mjs b/docs/operations/release-control/tools/check_edge_snapshot.mjs
+--- a/docs/operations/release-control/tools/check_edge_snapshot.mjs
++++ b/docs/operations/release-control/tools/check_edge_snapshot.mjs
+@@ -4,8 +4,8 @@
+ import assert from "node:assert/strict";
+ import { createHash } from "node:crypto";
+ import { execFileSync } from "node:child_process";
+-import { readFileSync, readdirSync, lstatSync } from "node:fs";
+-import { resolve, join, posix, relative } from "node:path";
++import { readFileSync, readdirSync, lstatSync, realpathSync } from "node:fs";
++import { resolve, join, posix, relative, isAbsolute, sep } from "node:path";
+ import { isDeepStrictEqual } from "node:util";
+ const hash = data => createHash("sha256").update(data).digest("hex");
+ const read = p => readFileSync(p, "utf8");
+@@ -32,10 +32,12 @@
+ }
+ function main() {
+   assert([3,4].includes(process.argv.length));
+-  const folder = resolve(process.argv[2]);
+-  assert(!lstatSync(folder).isSymbolicLink());
+-  const outside = relative(process.cwd(),folder);
+-  assert(outside.startsWith("..") || resolve(outside) === outside, "Keep private snapshots outside checkout");
++  const requestedFolder = resolve(process.argv[2]);
++  assert(lstatSync(requestedFolder).isDirectory());
++  const folder = realpathSync(requestedFolder);
++  const isOutside = path => path === ".." || path.startsWith(".." + sep) || isAbsolute(path);
++  assert(isOutside(relative(process.cwd(),requestedFolder)) &&
++    isOutside(relative(realpathSync(process.cwd()),folder)), "Keep private snapshots outside checkout");
+   const config = [...read("supabase/config.toml").matchAll(/^\[functions\.([a-z-]+)\]\s+verify_jwt\s*=\s*(false|true)/gm)];
+   const candidate = new Set(config.map(m=>m[1]));
+   assert.equal(candidate.size,17);
