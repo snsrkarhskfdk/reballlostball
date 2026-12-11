@@ -1,0 +1,45 @@
+diff --git a/docs/operations/release-control/tools/compare_fingerprint.mjs b/docs/operations/release-control/tools/compare_fingerprint.mjs
+index 568714c..e52b65f 100644
+--- a/docs/operations/release-control/tools/compare_fingerprint.mjs
++++ b/docs/operations/release-control/tools/compare_fingerprint.mjs
+@@ -29,7 +29,10 @@ try {
+   if (process.argv.length !== 4) throw new Error("usage");
+   const [a,b] = [load(process.argv[2]),load(process.argv[3])];
+   if (!valid(a) || !valid(b)) throw new Error("schema");
+-  if (!a.security || !b.security) console.error("LEGACY_FINGERPRINT: recapture both sides before cutover");
++  if (!a.security || !b.security) {
++    console.error("LEGACY_FINGERPRINT: recapture both sides before cutover");
++    process.exit(2);
++  }
+   const changed = [...new Set([...Object.keys(a),...Object.keys(b)])].filter(k => JSON.stringify(canonical(a[k])) !== JSON.stringify(canonical(b[k])));
+   console.log(changed.length ? "DIFF: " + changed.join(", ") : "IDENTICAL");
+   process.exitCode = changed.length ? 1 : 0;
+diff --git a/tests/backend/transfer-fingerprint.test.mjs b/tests/backend/transfer-fingerprint.test.mjs
+index 129f259..5711061 100644
+--- a/tests/backend/transfer-fingerprint.test.mjs
++++ b/tests/backend/transfer-fingerprint.test.mjs
+@@ -17,7 +17,7 @@ test("transfer gate compares security, refuses ambiguous and incomplete inputs,
+     writeFileSync(before, "\uFEFF" + JSON.stringify([{ fp }]));
+     for (const [candidate, expected] of [
+       [fp,0], [{fingerprint: fp},0], [{fp},0], [{...fp,security:{...digest,count:2}},1],
+-      [{...fp,auth_users_count:0},1], [{...fp,security:undefined},1],
++      [{...fp,auth_users_count:0},1], [{...fp,security:undefined},2],
+       [{...fp,cron:{}},2], [{...fp, security:{}},2], [{...fp,orders:1},2], [{...fp,row_counts:{}},2],
+       [{fp,fingerprint:fp},2], [null,2], [[],2], [[{fp},{fp}],2], [{},2],
+     ]) {
+@@ -26,5 +26,15 @@ test("transfer gate compares security, refuses ambiguous and incomplete inputs,
+       assert.equal(r.status, expected);
+       assert.doesNotMatch(r.stdout+r.stderr, /fixture-only-private|ffffffff/);
+     }
++    const legacy = {...fp, security:undefined};
++    for (const [left,right] of [[legacy,legacy],[legacy,fp],[fp,legacy]]) {
++      writeFileSync(before, JSON.stringify(left));
++      writeFileSync(after, JSON.stringify(right));
++      const r = spawnSync(process.execPath, ["docs/operations/release-control/tools/compare_fingerprint.mjs", before, after], {encoding:"utf8"});
++      assert.equal(r.status, 2);
++      assert.equal(r.stdout, "");
++      assert.match(r.stderr, /LEGACY_FINGERPRINT/);
++      assert.doesNotMatch(r.stderr, /fixture-only-private|ffffffff/);
++    }
+   } finally { rmSync(dir, {recursive:true,force:true}); }
+ });
