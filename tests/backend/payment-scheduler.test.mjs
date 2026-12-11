@@ -35,3 +35,18 @@ test("reconcile-payments accepts the Vault digest path with constant-time compar
   assert.match(edge, /await assertSchedulerSecret\(req\)/);
   assert.match(edge, /PAYMENT_RECONCILE_SECRET/);
 });
+
+const seoulPath = new URL("../../supabase/migrations/20261211000000_payment_reconcile_seoul_region.sql", import.meta.url);
+const seoul = await readFile(seoulPath, "utf8");
+
+test("Seoul-region reconcile migration keeps URL, Vault auth and body and only adds x-region", () => {
+  assert.match(seoul, /cron\.schedule\(\s*'reball-payment-reconciliation',\s*'\*\/2 \* \* \* \*'/);
+  assert.match(seoul, /'x-region', 'ap-northeast-2'/);
+  assert.match(seoul, /https:\/\/qbftalhhyfcndanrcwpy\.supabase\.co\/functions\/v1\/reconcile-payments/);
+  assert.match(seoul, /name = 'reball_payment_reconcile_scheduler'/);
+  assert.match(seoul, /jsonb_build_object\('limit', 25\)/);
+  assert.match(seoul, /timeout_milliseconds := 30000/);
+  assert.doesNotMatch(seoul, /vault\.create_secret|x-reball-reconcile-secret['"\s,:=]+[0-9a-f]{64,}/i);
+  // the original job targets the same function and carries no region, so the new file is the only region source
+  assert.doesNotMatch(migration, /x-region/);
+});
