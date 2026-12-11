@@ -105,6 +105,14 @@ R01~R06 TEST 증거는 승계(LIVE 아님). `c3c1318` 원격 CI PASS는 승계�
 - 빈 큐에서 cron이 성공한 것은 provider 연동 성공이 아니다. 서울 리전 호출과 실제 응답 리전, provider 응답은 승인된 TEST 환경에서만 검증한다.
 - migration 8건 이후의 최신 백업, EFS 복구 수단, cron·Vault·Edge 설정 복구 절차, 확장 객체 복원 오류 11건은 미검증으로 남긴다. 새 백업은 DB 비밀번호 재입력이 필요하다.
 
+### 자율 진행 기록 (12-11, GPT 코멘트 7608977055 지침 반영)
+- 사전점검 SQL(`evidence/REBALL_LIVE_PREFLIGHT_20261211.sql`)을 운영에서 읽기 전용 실행(`receipts/PREFLIGHT_RUN_20261211.json`): RPC 일치·RLS·예약·정산 대기열 **PASS**, 기존 주문 검토·storage는 MANUAL_GATE, **정산 크론 리전은 BLOCKED**(명령에 ap-northeast-2 없음). 이 실행은 기준 측정이며 전환 직전 재실행이 필요하다.
+- 서울 리전 후보: `supabase/migrations/20261211000000_payment_reconcile_seoul_region.sql`(헤더 `x-region: ap-northeast-2` 추가, 운영 미적용) + 테스트 4건 통과 + `check:sql` 통과. 적용해도 VERIFY_RUNTIME이며, 응답 헤더 `x-sb-edge-region`을 승인된 TEST에서 관측하기 전에는 PASS가 아니다.
+- 정산 감시: `tools/RECONCILE_MONITOR.sql`(대기열 적체·오류·정체 락·크론 호출 200). 운영 실행 결과 4항목 OK(대기 0, 30분 내 호출 15/15, 모두 200). 빈 대기열이라 토스 호출 성공의 증거는 아니다.
+- 이관·복원 비교 도구: `tools/PROD_FINGERPRINT.sql`, `tools/compare_fingerprint.mjs`, 기준 `receipts/PROD_FINGERPRINT_BASELINE_20261211.json`. 복원 범위(확장 11건 오류 = pg_cron/pg_net/vault)와 재생성 절차는 `CUTOVER_AND_ROLLBACK_PLAN_20261211_KO.md` 6절.
+- 판매자 매뉴얼 초안: `HANDOVER_MANUAL_KO.md`(화면 캡처·환불 버튼명·TEST 표시 위치는 확인 예정).
+- STEP 1(TEST/LIVE 격리) 코드: Opus 서브에이전트가 작업 중. 결과는 `evidence/TEST_LIVE_ISOLATION_20261211.md`에 기록되며, 검토 후 반영한다. 실제 주문 분류·운영 migration 적용은 하지 않았다.
+
 ### 사용자 개입 대기 (한 번에 모음)
 1. ~~승인 — REVIEW 재배포~~ 12-11 완료.
 2. **확인** — 토스 가맹점 콘솔에서 운영 주문 9건의 TEST/LIVE 거래내역 확인(주문번호·금액 대조).

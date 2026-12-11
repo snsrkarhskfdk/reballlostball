@@ -31,3 +31,16 @@
 
 ## 5. 지금 못 하는 것에 대한 명시
 격리 환경 검증, 토스 호출 경로(서울 리전), 후보 Edge의 운영 호환 실측, 새 백업, EFS 복구 확인은 **하지 않았다.** 결과를 PASS로 적지 않는다.
+
+## 6. 백업·복원 범위 (12-11 정리, 실제 새 복원은 하지 않음)
+기준: R07 백업 `reball_prod_20261210T115153Z.dump`(3,182,238 B, EFS, 사용자 PC 로컬)와 격리 복원 PASS 기록(`receipts/R07_20261210_*.json`).
+- **덤프에 들어 있는 것**: public 테이블 데이터와 스키마, 함수, 정책, 권한(복원 후 행 수 9/9/4/4/72, P0 함수 md5 일치로 확인).
+- **덤프로 복원되지 않는 것(복원 오류 11건의 정체)**: `pg_cron`, `pg_net`, `supabase_vault` 확장 객체. 복원 후 직접 다시 만들어야 한다.
+  1. 확장 3개를 대시보드에서 켠다.
+  2. 크론 2개: `supabase/migrations/20260827093500_expire_order_reservations_cron.sql`, `20260828060000_payment_reconcile_scheduler.sql`(+ 서울 리전판 `20261211000000_…`)의 `cron.schedule` 문만 재실행한다. 크론 명령은 지문(md5)으로 원본과 대조한다(`receipts/PROD_STATE_SNAPSHOT_20261211.json`).
+  3. Vault 비밀 `reball_payment_reconcile_scheduler`: 값은 덤프에 없다. 새 무작위 값을 만들어 Vault에 넣는다(Edge는 해시로 대조하므로 Edge 쪽 값은 따로 필요 없음). 값은 채팅·Git·로그에 남기지 않는다.
+  4. Edge Function 19개와 Edge Secrets: 소스는 롤백 세트(3절 1단계)에서, 비밀 값은 사용자가 직접 재입력한다.
+  5. 권한: 역할 비밀번호는 덤프에 없다. 복원 후 `tools/PROD_FINGERPRINT.sql` 결과를 기준 파일 `receipts/PROD_FINGERPRINT_BASELINE_20261211.json`과 `tools/compare_fingerprint.mjs`로 대조한다.
+- **복구 수단**: EFS 암호화 덤프는 같은 Windows 계정에서만 열린다. 계정·인증서를 잃으면 열 수 없으므로, 복호화 가능한 인증서 내보내기를 사용자가 직접 보관해야 한다(채팅으로 보내지 않음).
+- **새 백업**: 선행 조건 ③. 사용자가 DB 비밀번호를 창에서 직접 입력해 `tools/R07_backup_export.ps1`(또는 `R07_export_v2.cmd`)로 실행한다. 사용자 데이터는 GitHub·CI에 올리지 않는다.
+- **이관·복원 전후 비교**: 위 지문 SQL을 전·후에 실행해 `node tools/compare_fingerprint.mjs before.json after.json`이 IDENTICAL이어야 한다. migration으로 함수가 바뀌는 구간(TEST/LIVE 격리 migration 등)에서는 함수 digest·migrations 항목 차이가 예상 변경인지 별도로 기록한다.
