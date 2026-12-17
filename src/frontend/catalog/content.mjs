@@ -20,7 +20,7 @@ export const businessProfile = {
   owner: "이영석",
   businessNumber: "867-01-03727",
   mailOrderNumber: "제 2025 - 부천소사 -0655 호",
-  address: "부천시 소사구 경인로10번길 34",
+  address: "부천시 소사구 경인로10번길 34 101호",
   supportPhone: "010-8484-4646",
   supportEmail: "evil1229@naver.com",
   operationHours: "09:00 ~ 18:00 시",
